@@ -103,3 +103,11 @@ button.danger:hover:not(:disabled) { border-color:#cf222e; color:#cf222e; }
 .bk-board.dragging-any .bk-col { transition:outline-color .1s; outline:2px dashed transparent; outline-offset:-2px; }
 .bk-board.dragging-any .bk-col.bk-drop { outline-color:var(--link); background:color-mix(in srgb, var(--link) 8%, var(--side)); }
 .bk-empty[hidden], .bk-more[hidden] { display:none; }
+
+/* ---- collapsible sidebar ---- */
+#side-show { position:fixed; top:8px; left:8px; z-index:20; padding:2px 9px; font-size:15px; line-height:1.4; }
+#side-show[hidden] { display:none; }
+body.side-hidden #side { display:none; }
+body.side-hidden #main { padding-top:48px; }
+body.side-hidden #main.drawing { padding-top:48px; }
+body.side-hidden .excalidraw-live { height:calc(100vh - 116px); }

@@ -7,6 +7,19 @@
   const FILES = 'files/';
   const $ = (s) => document.querySelector(s);
   const tree = $('#tree'), doc = $('#doc'), filter = $('#filter'), main = $('#main');
+  const sideKey = 'notes.sideHidden';
+  const setSide = (hidden) => {
+    document.body.classList.toggle('side-hidden', hidden);
+    $('#side-show').hidden = !hidden;
+    try { localStorage.setItem(sideKey, hidden ? '1' : ''); } catch {}
+    window.dispatchEvent(new Event('resize'));
+  };
+  $('#side-hide').addEventListener('click', () => setSide(true));
+  $('#side-show').addEventListener('click', () => setSide(false));
+  document.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === '\\') { e.preventDefault(); setSide(!document.body.classList.contains('side-hidden')); }
+  });
+  try { if (localStorage.getItem(sideKey)) setSide(true); } catch {}
   const bar = { root: $('#bar'), title: $('#bar-title'), status: $('#bar-status'),
     edit: $('#b-edit'), save: $('#b-save'), close: $('#b-close'), rename: $('#b-rename'), del: $('#b-delete') };
   const enc = (p) => p.split('/').map(encodeURIComponent).join('/');

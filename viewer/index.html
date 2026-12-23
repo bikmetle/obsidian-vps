@@ -9,13 +9,14 @@
 </head>
 <body>
 <aside id="side">
-  <div id="brand"><span>Notes</span><span class="spacer"></span>
+  <div id="brand"><button id="side-hide" type="button" title="Hide sidebar (Ctrl+\)">«</button><span>Notes</span><span class="spacer"></span>
     <button id="new-note" type="button" title="Create a new note">＋ Note</button>
     <button id="new-drawing" type="button" title="Create a new Excalidraw drawing">＋ Drawing</button>
   </div>
   <input id="filter" type="search" placeholder="Filter this folder…" autocomplete="off">
   <nav id="tree"></nav>
 </aside>
+<button id="side-show" type="button" title="Show sidebar (Ctrl+\)" hidden>☰</button>
 <main id="main">
   <div id="bar" hidden>
     <span id="bar-title"></span>
