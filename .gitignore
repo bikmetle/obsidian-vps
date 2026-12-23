@@ -1,1 +1,6 @@
 .env
+viewer-build/node_modules/
+viewer/vendor/excalidraw/
+.api.env
+.api-secret
+__pycache__/

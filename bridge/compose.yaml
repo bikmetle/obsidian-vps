@@ -14,3 +14,27 @@ services:
       - /home/bikmetle/Notes:/app/data/vault
       - ./dat:/app/dat           # config.json (contains DB credentials) + bridge state
       - ./location_data:/deno-dir/location_data
+
+  # Write API behind nginx (https://labhealth.pro/notes/api/). Localhost only; needs the shared secret from nginx.
+  notes-api:
+    image: python:3.13-alpine
+    restart: unless-stopped
+    user: "1003:1003"
+    command: ["python", "-u", "/app/server.py"]
+    ports:
+      - "127.0.0.1:8091:8091"
+    environment:
+      NOTES_ROOT: /notes
+      NOTES_TRASH: /trash
+      NOTES_ALLOWED_HOSTS: labhealth.pro
+      PORT: "8091"
+    env_file:
+      - .api.env            # NOTES_API_SECRET=... (mode 600, not in git)
+    volumes:
+      - ./notes-api/server.py:/app/server.py:ro
+      - /home/bikmetle/Notes:/notes
+      - /home/bikmetle/notes-trash:/trash
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: [/tmp]

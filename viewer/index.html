@@ -5,14 +5,30 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Notes</title>
 <link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="vendor/excalidraw/fonts.css">
 </head>
 <body>
 <aside id="side">
-  <div id="brand">Notes</div>
+  <div id="brand"><span>Notes</span><span class="spacer"></span>
+    <button id="new-note" type="button" title="Create a new note">＋ Note</button>
+    <button id="new-drawing" type="button" title="Create a new Excalidraw drawing">＋ Drawing</button>
+  </div>
   <input id="filter" type="search" placeholder="Filter this folder…" autocomplete="off">
   <nav id="tree"></nav>
 </aside>
-<main id="main"><article id="doc"><p class="muted">Select a note.</p></article></main>
+<main id="main">
+  <div id="bar" hidden>
+    <span id="bar-title"></span>
+    <span id="bar-status" class="muted"></span>
+    <span class="spacer"></span>
+    <button id="b-edit" type="button">Edit</button>
+    <button id="b-save" type="button" class="primary">Save</button>
+    <button id="b-close" type="button">Close editor</button>
+    <button id="b-rename" type="button">Rename</button>
+    <button id="b-delete" type="button" class="danger">Delete</button>
+  </div>
+  <article id="doc"><p class="muted">Select a note.</p></article>
+</main>
 <script src="vendor/marked.umd.js"></script>
 <script src="vendor/purify.min.js"></script>
 <script src="app.js"></script>

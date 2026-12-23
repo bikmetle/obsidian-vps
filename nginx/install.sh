@@ -1,26 +1,34 @@
 #!/bin/bash
 # Run on the VPS as root: installs the /notes location into the labhealth.pro site.
-# usage: sudo bash install.sh <htpasswd-file>
+# usage: sudo bash install.sh [htpasswd-file]   (re-run without args to update the location block)
 set -euo pipefail
 SITE=/etc/nginx/sites-available/labhealth.pro
 SNIPPET=/home/bikmetle/obsidian-sync/nginx/notes.conf
-HTPASS_SRC=$1
+HTPASS_SRC=${1:-}
 
-install -m 640 -o root -g www-data "$HTPASS_SRC" /etc/nginx/.htpasswd-notes
-
-if grep -q 'Notes web view' "$SITE"; then
-  echo "snippet already present, not re-inserting"
-else
-  cp -a "$SITE" "$SITE.bak.$(date +%Y%m%d%H%M%S)"
-  python3 - "$SITE" "$SNIPPET" <<'PY'
-import sys
-site, snip = sys.argv[1], sys.argv[2]
-s = open(site).read(); add = open(snip).read()
-marker = "    location = /webapp {"
-assert s.count(marker) == 1, "marker not unique"
-open(site, "w").write(s.replace(marker, add + marker))
-PY
+if [ -n "$HTPASS_SRC" ]; then
+  install -m 640 -o root -g www-data "$HTPASS_SRC" /etc/nginx/.htpasswd-notes
 fi
+
+cp -a "$SITE" "$SITE.bak.$(date +%Y%m%d%H%M%S)"
+SECRET_FILE=/home/bikmetle/obsidian-sync/.api-secret
+[ -s "$SECRET_FILE" ] || { echo "missing $SECRET_FILE" >&2; exit 1; }
+python3 - "$SITE" "$SNIPPET" "$SECRET_FILE" <<'PY'
+import sys
+site, snip, secret_file = sys.argv[1], sys.argv[2], sys.argv[3]
+secret = open(secret_file).read().strip()
+assert len(secret) >= 24 and all(c.isalnum() for c in secret), "bad secret"
+s = open(site).read(); add = open(snip).read().replace("__NOTES_API_SECRET__", secret)
+start_marker = "    # --- Notes web view"
+end_marker = "    location = /webapp {"
+assert s.count(end_marker) == 1, "end marker not unique"
+if start_marker in s:                      # update: replace the existing block
+    a = s.index(start_marker); b = s.index(end_marker)
+    s = s[:a] + add + s[b:]
+else:                                      # first install
+    s = s.replace(end_marker, add + end_marker)
+open(site, "w").write(s)
+PY
 
 if nginx -t; then
   systemctl reload nginx && echo "nginx reloaded"

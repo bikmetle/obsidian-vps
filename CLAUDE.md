@@ -22,3 +22,29 @@
 - No E2EE / path obfuscation is configured in the LiveSync plugin; if that is ever enabled, set `LIVESYNC_PASSPHRASE` in `.env` and re-render the config.
 - A full DB backup from before the first bridge start is at `/home/bikmetle/backups/` on the host.
 - `.env` also holds `COUCHDB_USER` / `COUCHDB_PASSWORD` / `COUCHDB_DB`. Never print them; pass over ssh stdin, not argv.
+- Excalidraw: `*.excalidraw.md` / `*.excalidraw` notes are rendered to SVG in the viewer (lazy-loaded ~8 MB bundle + fonts, served gzip).
+  The bundle is built, not committed: `bash viewer-build/build.sh` writes `viewer/vendor/excalidraw/` (git-ignored); then
+  `scp -r viewer/. hostkey:/home/bikmetle/obsidian-sync/viewer/`. After editing `nginx/notes.conf`, scp it and re-run
+  `sudo bash ~/obsidian-sync/nginx/install.sh` on the host (replaces the block, backs up the site file, `nginx -t` before reload).
+
+## Editing from the web (notes-api + editors)
+
+- After the nginx login the viewer can edit: markdown/text notes (textarea + Save, Ctrl+S), create/rename/delete files, and open
+  `*.excalidraw.md` in the full Excalidraw editor (toolbar, properties panel, library from `local-library.excalidrawlib`, paste images).
+- Writes go through `notes-api/server.py` (stdlib Python, container `notes-api` in `bridge/compose.yaml`, `127.0.0.1:8091`,
+  reached at `/notes/api/` via nginx). Guards: nginx basic auth + shared secret header (`~/obsidian-sync/.api-secret`, `.api.env`,
+  substituted into nginx by `nginx/install.sh`; never in git), `X-Requested-With` + same-origin `Origin` check, vault-confined paths
+  (no `..`, dotfiles or symlinks), allowed types only (md txt canvas base excalidraw excalidrawlib + images create-only), size limits.
+- Optimistic concurrency: PUT/DELETE need `If-Match: <sha256 loaded>`; a stale version gets 409 and the UI asks before overwriting.
+- Nothing is destroyed: previous versions (30 per file) and deleted files are copied to `/home/bikmetle/notes-trash/` on the host (outside the vault).
+- The API writes `<name>.websave.tmp` then renames; the bridge ignores `**/*.websave.tmp` (`bridge/render-config.sh`). Changes reach
+  CouchDB (and the Obsidian devices) through the bridge within a few seconds. CouchDB ids starting with `_` are stored with a leading `/`.
+- Excalidraw files are written in the Obsidian plugin's format (`viewer-build/excalidraw-md.js`): header kept verbatim, text/links/embedded
+  sections regenerated, 256-char compressed chunks, new text/linked elements get 8-char ids (the plugin's text-section regex needs 8).
+  An unchanged save reproduces the file byte-for-byte.
+- Tests: `python3 tests/test_notes_api.py` and `FIXTURES=<dir with *.excalidraw.md> node --test tests/excalidraw-md.test.mjs`
+  (fixtures are not committed: one is a private note, the plugin's samples are AGPL).
+- Deploy: `scp notes-api/server.py` and `bridge/compose.yaml` (-> `compose.yaml`) to `~/obsidian-sync/`, `docker compose up -d notes-api`;
+  viewer: `bash viewer-build/build.sh` then `scp -r viewer/. hostkey:/home/bikmetle/obsidian-sync/viewer/`.
+- Known: note `TaskNotes/Tasks/look for a job.md` (rev 36 in CouchDB) references a missing chunk `h:m4e31mevog4u`, so the bridge logs
+  "Corrupted document" for it and the file on disk stays at its older version until the device re-uploads / "Verify and repair" is run in the plugin.

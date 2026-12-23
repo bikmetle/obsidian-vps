@@ -1,18 +1,87 @@
-// Read-only viewer for the synced vault. Lists folders via nginx's JSON autoindex
-// (files/ is an alias of /home/bikmetle/Notes) and renders Markdown client-side.
-// Output is sanitized with DOMPurify; the page also runs under a strict CSP.
+// Notes viewer/editor for the synced vault.
+//  * Reads: nginx JSON autoindex + static files under files/ (read-only, basic auth).
+//  * Writes: the notes-api service under api/ (same basic auth, optimistic concurrency, server-side trash).
+//  * Markdown is sanitized with DOMPurify and the page runs under a strict CSP (no inline script).
 (() => {
   'use strict';
   const FILES = 'files/';
   const $ = (s) => document.querySelector(s);
-  const tree = $('#tree'), doc = $('#doc'), filter = $('#filter');
+  const tree = $('#tree'), doc = $('#doc'), filter = $('#filter'), main = $('#main');
+  const bar = { root: $('#bar'), title: $('#bar-title'), status: $('#bar-status'),
+    edit: $('#b-edit'), save: $('#b-save'), close: $('#b-close'), rename: $('#b-rename'), del: $('#b-delete') };
   const enc = (p) => p.split('/').map(encodeURIComponent).join('/');
   const IMG = /\.(png|jpe?g|gif|svg|webp|avif|bmp)$/i;
+  const EXCALI = /\.excalidraw\.md$/i;
+  const EDITABLE = /\.(md|txt|canvas|base)$/i;                  // keep in sync with TEXT_EXT in notes-api/server.py
+  const BINARY = /\.(pdf|docx?|xlsx?|ods|odt|odp|pptx?|zip|7z|rar|gz|mp3|m4a|wav|ogg|mp4|mov|mkv|webm|epub|sqlite|bin)$/i;
   const dirCache = new Map();
 
+  // ---------------------------------------------------------------- state
+  const state = { path: null, kind: null, version: null, dirty: false, editing: false, handle: null, area: null, status: '', statusKind: '' };
+  const isDirty = () => state.dirty;
+
+  function setStatus(text, kind) { state.status = text || ''; state.statusKind = kind || ''; renderBar(); }
+  function setDirty(d) { state.dirty = d; if (d) { state.status = 'Unsaved changes'; state.statusKind = 'dirty'; } renderBar(); }
+
+  function renderBar() {
+    const k = state.kind;
+    bar.root.hidden = !state.path;
+    bar.title.textContent = state.path ? state.path.split('/').pop() : '';
+    bar.title.title = state.path || '';
+    bar.status.textContent = state.status;
+    bar.status.className = 'muted ' + state.statusKind;
+    const drawing = k === 'drawing';
+    bar.edit.hidden = !(k === 'text' && !state.editing && EDITABLE.test(state.path || ''));
+    bar.save.hidden = !(state.editing || drawing);
+    bar.save.disabled = drawing ? false : !state.dirty;
+    bar.close.hidden = !state.editing;
+    main.classList.toggle('drawing', drawing);
+  }
+
+  // ---------------------------------------------------------------- api client
+  class ApiError extends Error { constructor(status, body) { super((body && body.error) || ('HTTP ' + status)); this.status = status; this.body = body || {}; } }
+
+  async function api(method, url, { body, headers } = {}) {
+    const r = await fetch(url, { method, body, credentials: 'same-origin',
+      headers: { 'X-Requested-With': 'notes-viewer', ...(headers || {}) } });
+    if (!r.ok) { let j = null; try { j = await r.json(); } catch { /* not json */ } throw new ApiError(r.status, j); }
+    return r;
+  }
+  const fileUrl = (p) => 'api/file?path=' + encodeURIComponent(p);
+  async function apiGet(path) {
+    const r = await api('GET', fileUrl(path));
+    return { bytes: await r.arrayBuffer(), version: r.headers.get('X-Version') };
+  }
+  async function apiGetText(path) {
+    const { bytes, version } = await apiGet(path);
+    return { text: new TextDecoder('utf-8').decode(bytes), version };
+  }
+  async function apiPut(path, body, cond) {     // cond: { ifMatch } | { create: true }
+    const headers = cond.create ? { 'If-None-Match': '*' } : { 'If-Match': cond.ifMatch };
+    return (await api('PUT', fileUrl(path), { body, headers })).json();
+  }
+  async function apiDelete(path, version) { return (await api('DELETE', fileUrl(path), { headers: { 'If-Match': version } })).json(); }
+  async function apiMove(from, to) {
+    return (await api('POST', 'api/move', { body: JSON.stringify({ from, to }), headers: { 'Content-Type': 'application/json' } })).json();
+  }
+  // Save with conflict handling: if the file changed on the server since we loaded it, ask before overwriting.
+  async function putWithConflict(path, body, version) {
+    try { return await apiPut(path, body, { ifMatch: version }); }
+    catch (e) {
+      if (e.status === 409 && e.body.reason === 'conflict') {
+        if (!confirm('"' + path.split('/').pop() + '" was changed somewhere else (e.g. synced from another device) since you opened it.\n\n' +
+                     'OK = overwrite it with your version (the other version is kept in the server trash)\nCancel = keep editing')) return null;
+        return await apiPut(path, body, { ifMatch: e.body.version });
+      }
+      throw e;
+    }
+  }
+  const errText = (e) => e instanceof ApiError ? (e.status === 401 ? 'Not logged in' : e.message) : String(e.message || e);
+
+  // ---------------------------------------------------------------- tree
   async function list(dir) {            // dir: '' or 'a/b/' (decoded)
     if (dirCache.has(dir)) return dirCache.get(dir);
-    const r = await fetch(FILES + enc(dir), { credentials: 'same-origin' });   // dir is '' or ends with '/'
+    const r = await fetch(FILES + enc(dir), { credentials: 'same-origin' });
     if (!r.ok) throw new Error('list ' + dir + ': ' + r.status);
     const items = (await r.json()).filter((i) => !i.name.startsWith('.'));
     items.sort((a, b) => (a.type === b.type ? a.name.localeCompare(b.name, undefined, { numeric: true })
@@ -39,9 +108,7 @@
     return li;
   }
 
-  async function fill(ul, dir) {
-    for (const item of await list(dir)) ul.append(node(item, dir));
-  }
+  async function fill(ul, dir) { for (const item of await list(dir)) ul.append(node(item, dir)); }
 
   async function toggle(li, row, dir, forceOpen) {
     let sub = li.querySelector(':scope > ul');
@@ -65,12 +132,23 @@
     }
   }
 
+  async function refreshTree() {        // after create / rename / delete: re-read folders, keep the open ones open
+    const open = [...tree.querySelectorAll('div.dir.open')].map((d) => d.dataset.path);
+    dirCache.clear();
+    const ul = document.createElement('ul');
+    tree.replaceChildren(ul);
+    await fill(ul, '');
+    for (const d of open.sort((a, b) => a.length - b.length)) await reveal(d + '/x');
+    if (state.path) markActive(state.path);
+  }
+
   function markActive(path) {
     tree.querySelectorAll('.active').forEach((e) => e.classList.remove('active'));
     const row = [...tree.querySelectorAll('div.file')].find((d) => d.dataset.path === path);
     if (row) { row.classList.add('active'); row.scrollIntoView({ block: 'nearest' }); }
   }
 
+  // ---------------------------------------------------------------- markdown rendering
   const resolveRel = (base, rel) => {
     const out = base.split('/').slice(0, -1);
     for (const seg of rel.split('/')) {
@@ -94,38 +172,7 @@
       });
   }
 
-  async function findByName(path) {      // BFS over folders for a file with the same name
-    const want = path.split('/').pop().toLowerCase();
-    const queue = [''];
-    while (queue.length) {
-      const dir = queue.shift();
-      for (const it of await list(dir)) {
-        if (it.type === 'directory') queue.push(dir + it.name + '/');
-        else if (it.name.toLowerCase() === want) return dir + it.name;
-      }
-    }
-    return null;
-  }
-
-  async function open(path) {
-    markActive(path);
-    doc.innerHTML = '<p class="muted">Loading…</p>';
-    let r = await fetch(FILES + enc(path), { credentials: 'same-origin' });
-    if (r.status === 404) {
-      const found = await findByName(path).catch(() => null);
-      if (found && found !== path) {
-        history.replaceState(null, '', '#/' + enc(found));
-        path = found; markActive(path); await reveal(path);
-        r = await fetch(FILES + enc(path), { credentials: 'same-origin' });
-      }
-    }
-    if (!r.ok) { doc.innerHTML = ''; const p = document.createElement('p'); p.className = 'muted';
-      p.textContent = 'Could not open ' + path + ' (' + r.status + ')'; doc.append(p); return; }
-    document.title = path.split('/').pop().replace(/\.md$/i, '') + ' · Notes';
-    if (IMG.test(path)) {
-      doc.innerHTML = ''; const img = document.createElement('img'); img.src = FILES + enc(path); doc.append(img); return;
-    }
-    let text = await r.text();
+  function renderMarkdown(path, text) {
     text = text.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, '');           // strip YAML front matter
     if (!/\.md$/i.test(path)) text = '```\n' + text.replace(/```/g, '\\`\\`\\`') + '\n```';
     const html = marked.parse(obsidianToMd(text, path), { gfm: true, breaks: true });
@@ -146,16 +193,319 @@
       }
     }
     doc.replaceChildren(tpl.content);
-    $('#main').scrollTop = 0;
   }
 
+  // ---------------------------------------------------------------- vault helpers
+  async function findByName(path) {      // BFS over folders for a file with the same name
+    const want = path.split('/').pop().toLowerCase();
+    const queue = [''];
+    while (queue.length) {
+      const dir = queue.shift();
+      for (const it of await list(dir)) {
+        if (it.type === 'directory') queue.push(dir + it.name + '/');
+        else if (it.name.toLowerCase() === want) return dir + it.name;
+      }
+    }
+    return null;
+  }
+
+  const MIME = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif',
+                 svg: 'image/svg+xml', webp: 'image/webp', avif: 'image/avif', bmp: 'image/bmp' };
+  const EXT = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp', 'image/avif': 'avif', 'image/bmp': 'bmp' };
+
+  async function loadVaultImage(name, notePath) {   // [[wikilink]] -> data URL (same folder, vault root, then by name)
+    const base = notePath.includes('/') ? notePath.slice(0, notePath.lastIndexOf('/') + 1) : '';
+    const tryPaths = name.includes('/') ? [name] : [base + name, name];
+    let resp = null;
+    for (const p of tryPaths) {
+      const r = await fetch(FILES + enc(p), { credentials: 'same-origin' });
+      if (r.ok) { resp = r; break; }
+    }
+    if (!resp) {
+      const found = await findByName(name);
+      if (found) resp = await fetch(FILES + enc(found), { credentials: 'same-origin' });
+    }
+    if (!resp || !resp.ok) return null;
+    const mimeType = MIME[name.split('.').pop().toLowerCase()] || 'application/octet-stream';
+    const blob = new Blob([await resp.arrayBuffer()], { type: mimeType });
+    const dataURL = await new Promise((res, rej) => {
+      const fr = new FileReader(); fr.onload = () => res(fr.result); fr.onerror = rej; fr.readAsDataURL(blob);
+    });
+    return { dataURL, mimeType };
+  }
+
+  function dataUrlBytes(dataURL) {         // (fetch() of data: URLs is blocked by our CSP)
+    const b64 = dataURL.slice(dataURL.indexOf(',') + 1);
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  const stamp = () => { const d = new Date(), p = (n) => String(n).padStart(2, '0');
+    return d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds()); };
+  const rnd = () => Math.random().toString(36).slice(2, 5);
+
+  async function attachmentDir(notePath) {  // where pasted images go: an existing attachment folder next to the note, else the note's folder
+    const dir = notePath.includes('/') ? notePath.slice(0, notePath.lastIndexOf('/') + 1) : '';
+    const sub = (await list(dir)).find((i) => i.type === 'directory' && /^(attachements|attachments|assets|files)$/i.test(i.name));
+    return sub ? dir + sub.name + '/' : dir;
+  }
+
+  // ---------------------------------------------------------------- Excalidraw
+  let excaliLoaded;
+  function loadExcalidraw() {            // ~8 MB bundle: only fetched when a drawing is opened
+    if (!excaliLoaded) {
+      window.EXCALIDRAW_ASSET_PATH = new URL('vendor/excalidraw/', location.href).href;   // local fonts, no CDN
+      const css = document.createElement('link');
+      css.rel = 'stylesheet'; css.href = 'vendor/excalidraw/excalidraw.css';
+      document.head.append(css);
+      excaliLoaded = new Promise((resolve, reject) => {
+        const el = document.createElement('script');
+        el.src = 'vendor/excalidraw/excalidraw-render.js';
+        el.onload = resolve;
+        el.onerror = () => { excaliLoaded = null; reject(new Error('Could not load the Excalidraw editor')); };
+        document.head.append(el);
+      });
+    }
+    return excaliLoaded;
+  }
+
+  // The plugin keeps the shape library in a *.excalidrawlib file; load it into the editor and write changes back.
+  async function loadLibrary() {
+    try {
+      const found = await findByName('local-library.excalidrawlib');
+      if (!found) return null;
+      const { text, version } = await apiGetText(found);
+      const j = JSON.parse(text);
+      const items = j.libraryItems || j.library;
+      if (!Array.isArray(items)) return null;
+      return { path: found, json: j, version, ids: libSig(items) };
+    } catch { return null; }
+  }
+  const libSig = (items) => items.map((i) => (i.id || '') + (i.status || '') + (i.elements ? i.elements.length : 0)).join('|');
+
+  function libraryWriter(lib) {
+    let timer = null, busy = false;
+    return (items) => {
+      if (!lib || libSig(items) === lib.ids) return;                  // the editor reports the initial load too: ignore
+      clearTimeout(timer);
+      timer = setTimeout(async () => {
+        if (busy) return; busy = true;
+        try {
+          const body = JSON.stringify({ ...lib.json, libraryItems: items }, null, '\t');
+          const res = await apiPut(lib.path, body, { ifMatch: lib.version });
+          lib.version = res.version; lib.ids = libSig(items); lib.json = { ...lib.json, libraryItems: items };
+          if (state.kind === 'drawing') setStatus('Library saved', '');
+        } catch (e) { if (state.kind === 'drawing') setStatus('Library not saved: ' + errText(e), 'error'); }
+        finally { busy = false; }
+      }, 1500);
+    };
+  }
+
+  async function openDrawing(path) {
+    doc.innerHTML = '<p class="muted">Loading drawing…</p>';
+    await loadExcalidraw();
+    const { text, version } = await apiGetText(path);
+    const lib = await loadLibrary();
+    const dark = matchMedia('(prefers-color-scheme: dark)').matches;
+    const host = document.createElement('div');
+    host.className = 'excalidraw-live';
+    doc.replaceChildren(host);
+    doc.classList.add('wide');
+    state.kind = 'drawing'; state.version = version;
+    const attach = await attachmentDir(path);
+    state.handle = await window.ExcalidrawEditor.mount(host, text, {
+      dark,
+      loadImage: (n) => loadVaultImage(n, path),
+      libraryItems: lib ? (lib.json.libraryItems || lib.json.library) : undefined,
+      onLibraryChange: libraryWriter(lib),
+      onDirty: (d) => setDirty(d),
+      newImageName: (mime) => 'Pasted image ' + stamp() + rnd() + '.' + (EXT[mime] || 'png'),
+    });
+    state.attach = attach;
+    host.addEventListener('keydown', (e) => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); saveCurrent(); } });
+    setStatus(state.handle.count + ' elements', '');
+  }
+
+  async function saveDrawing() {
+    const out = state.handle.save();
+    for (const u of out.uploads) {                                     // pasted images go into the vault first
+      await apiPut(state.attach + u.name, dataUrlBytes(u.dataURL), { create: true });
+    }
+    const res = await putWithConflict(state.path, out.md, state.version);
+    if (!res) return false;
+    state.version = res.version;
+    state.handle.commit(out);
+    if (out.uploads.length) dirCache.clear();
+    setStatus('Saved ' + new Date().toLocaleTimeString(), '');
+    return true;
+  }
+
+  // ---------------------------------------------------------------- text editing
+  async function startEdit() {
+    try {
+      const { text, version } = await apiGetText(state.path);
+      state.version = version; state.editing = true;
+      const ta = document.createElement('textarea');
+      ta.className = 'md-editor'; ta.spellcheck = false; ta.value = text;
+      ta.addEventListener('input', () => setDirty(true));
+      ta.addEventListener('keydown', (e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); saveCurrent(); }
+        if (e.key === 'Tab' && !e.shiftKey && !e.ctrlKey && !e.altKey) {            // tab inserts a tab, it does not leave the field
+          e.preventDefault(); const s = ta.selectionStart; ta.setRangeText('\t', s, ta.selectionEnd, 'end'); setDirty(true);
+        }
+      });
+      state.area = ta; doc.classList.add('wide');
+      doc.replaceChildren(ta); ta.focus();
+      state.dirty = false; setStatus('Editing', '');
+    } catch (e) { setStatus('Could not load for editing: ' + errText(e), 'error'); }
+  }
+
+  async function saveText() {
+    const res = await putWithConflict(state.path, state.area.value, state.version);
+    if (!res) return false;
+    state.version = res.version; state.dirty = false;
+    setStatus('Saved ' + new Date().toLocaleTimeString(), '');
+    return true;
+  }
+
+  async function saveCurrent() {
+    if (!state.path || (!state.editing && state.kind !== 'drawing')) return;
+    setStatus('Saving…', '');
+    try {
+      const ok = state.kind === 'drawing' ? await saveDrawing() : await saveText();
+      if (!ok) setStatus(state.dirty ? 'Unsaved changes' : '', state.dirty ? 'dirty' : '');
+      else renderBar();
+    } catch (e) { setStatus('Save failed: ' + errText(e), 'error'); }
+  }
+
+  async function closeEditor() {
+    if (isDirty() && !confirm('Discard your unsaved changes?')) return;
+    state.dirty = false;
+    await open(state.path, true);
+  }
+
+  // ---------------------------------------------------------------- file operations
+  function guardUnsaved() { return !isDirty() || confirm('You have unsaved changes. Discard them?'); }
+
+  function currentFolder() {
+    return state.path && state.path.includes('/') ? state.path.slice(0, state.path.lastIndexOf('/') + 1) : '';
+  }
+
+  async function createFile(kind) {
+    if (!guardUnsaved()) return;
+    const suggestion = currentFolder() + (kind === 'drawing' ? 'New drawing' : 'Untitled');
+    let name = prompt((kind === 'drawing' ? 'New drawing' : 'New note') + ' — path inside the vault (folders are created if needed):', suggestion);
+    if (!name) return;
+    name = name.trim().replace(/^\/+/, '');
+    if (kind === 'drawing') { if (!EXCALI.test(name)) name = name.replace(/\.md$/i, '').replace(/\.excalidraw$/i, '') + '.excalidraw.md'; }
+    else if (!/\.[A-Za-z0-9]+$/.test(name.split('/').pop())) name += '.md';
+    try {
+      let body = '';
+      if (kind === 'drawing') { await loadExcalidraw(); body = window.ExcalidrawEditor.emptyDrawingMd(); }
+      await apiPut(name, body, { create: true });
+      state.dirty = false;
+      await refreshTree();
+      await reveal(name);
+      state.path = null;                                              // force reopen even if the hash is unchanged
+      const hash = '#/' + enc(name);
+      if (location.hash === hash) await route(); else location.hash = hash;
+    } catch (e) { alert('Could not create "' + name + '": ' + errText(e)); }
+  }
+
+  async function renameCurrent() {
+    if (!state.path || !guardUnsaved()) return;
+    const to = (prompt('Rename / move to (path inside the vault):', state.path) || '').trim().replace(/^\/+/, '');
+    if (!to || to === state.path) return;
+    try {
+      await apiMove(state.path, to);
+      state.dirty = false;
+      await refreshTree(); await reveal(to);
+      state.path = null;
+      location.hash = '#/' + enc(to);
+    } catch (e) { alert('Could not rename: ' + errText(e)); }
+  }
+
+  async function deleteCurrent() {
+    if (!state.path) return;
+    const path = state.path;
+    if (!confirm('Delete "' + path + '"?\n\nIt is removed from every synced device. A copy is kept in the server trash.')) return;
+    try {
+      const { version } = await apiGet(path);                         // delete exactly what exists now
+      await apiDelete(path, version);
+      state.dirty = false; teardown(); state.path = null; state.kind = null;
+      const p = document.createElement('p'); p.className = 'muted'; p.textContent = 'Deleted "' + path + '".';
+      doc.replaceChildren(p);
+      history.replaceState(null, '', location.pathname);
+      renderBar();
+      await refreshTree();
+    } catch (e) { alert('Could not delete: ' + errText(e)); }
+  }
+
+  // ---------------------------------------------------------------- opening files
+  function teardown() {
+    if (state.handle) { try { state.handle.unmount(); } catch { /* already gone */ } state.handle = null; }
+    state.area = null; state.editing = false;
+    doc.classList.remove('wide');
+  }
+
+  async function open(path, force) {
+    teardown();
+    state.path = path; state.version = null; state.dirty = false; state.status = ''; state.statusKind = '';
+    state.kind = 'text'; renderBar();
+    markActive(path);
+    doc.innerHTML = '<p class="muted">Loading…</p>';
+    try {
+      if (EXCALI.test(path)) { await openDrawing(path); renderBar(); return; }
+      if (IMG.test(path)) {
+        state.kind = 'binary';
+        doc.innerHTML = ''; const img = document.createElement('img'); img.src = FILES + enc(path); doc.append(img); renderBar(); return;
+      }
+      if (BINARY.test(path)) {
+        state.kind = 'binary';
+        const p = document.createElement('p'); p.className = 'muted binary-note';
+        const a = document.createElement('a'); a.href = FILES + enc(path); a.textContent = 'Download ' + path.split('/').pop(); a.setAttribute('download', '');
+        p.append('This file type can not be shown here. ', a, '.');
+        doc.replaceChildren(p); renderBar(); return;
+      }
+      const r = await fetch(FILES + enc(path), { credentials: 'same-origin' });
+      if (r.status === 404 && !force) {                                // [[wikilink]]: find the note by name anywhere in the vault
+        const found = await findByName(path).catch(() => null);
+        if (found && found !== path) { history.replaceState(null, '', '#/' + enc(found)); await reveal(found); return open(found, true); }
+      }
+      if (!r.ok) { state.kind = null; doc.innerHTML = ''; const p = document.createElement('p'); p.className = 'muted';
+        p.textContent = 'Could not open ' + path + ' (' + r.status + ')'; doc.append(p); renderBar(); return; }
+      document.title = path.split('/').pop().replace(/\.md$/i, '') + ' · Notes';
+      renderMarkdown(path, await r.text());
+      renderBar();
+    } catch (e) {
+      doc.innerHTML = ''; const p = document.createElement('p'); p.className = 'muted';
+      p.textContent = 'Could not open: ' + errText(e); doc.append(p); state.kind = null; renderBar();
+    }
+    main.scrollTop = 0;
+  }
+
+  let shownHash = location.hash;
   async function route() {
     const m = location.hash.match(/^#\/(.+)$/);
     if (!m) return;
     const path = decodeURIComponent(m[1]);
+    if (path !== state.path && !guardUnsaved()) { history.replaceState(null, '', shownHash); return; }   // stay where we are
+    shownHash = location.hash;
     await reveal(path);
     await open(path);
   }
+
+  // ---------------------------------------------------------------- wiring
+  bar.edit.addEventListener('click', startEdit);
+  bar.save.addEventListener('click', saveCurrent);
+  bar.close.addEventListener('click', closeEditor);
+  bar.rename.addEventListener('click', renameCurrent);
+  bar.del.addEventListener('click', deleteCurrent);
+  $('#new-note').addEventListener('click', () => createFile('note'));
+  $('#new-drawing').addEventListener('click', () => createFile('drawing'));
+  window.addEventListener('beforeunload', (e) => { if (isDirty()) { e.preventDefault(); e.returnValue = ''; } });
 
   filter.addEventListener('input', () => {
     const q = filter.value.toLowerCase();
@@ -170,6 +520,7 @@
     try { await fill(ul, ''); } catch (e) { tree.textContent = String(e.message); return; }
     if (!ul.children.length) tree.innerHTML = '<p class="muted empty">No notes yet.</p>';
     window.addEventListener('hashchange', route);
+    renderBar();
     route();
   })();
 })();

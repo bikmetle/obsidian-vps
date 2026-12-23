@@ -1,0 +1,14 @@
+{
+  "name": "viewer-build",
+  "private": true,
+  "description": "Builds viewer/vendor/excalidraw (SVG renderer for Obsidian Excalidraw notes). Output is git-ignored.",
+  "type": "module",
+  "scripts": { "build": "bash build.sh", "test": "node --test ../tests/" },
+  "dependencies": {
+    "@excalidraw/excalidraw": "0.18.1",
+    "esbuild": "0.28.2",
+    "lz-string": "1.5.0",
+    "react": "18.3.1",
+    "react-dom": "18.3.1"
+  }
+}

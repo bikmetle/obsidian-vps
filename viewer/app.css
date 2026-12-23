@@ -39,3 +39,27 @@ body { margin:0; display:flex; height:100vh; background:var(--bg); color:var(--f
   #side { width:100%; max-height:40vh; border-right:0; border-bottom:1px solid var(--line); }
   #main { padding:16px; }
 }
+
+.wide { max-width:none !important; }
+
+.spacer { flex:1; }
+button { font:inherit; font-size:13px; padding:4px 10px; border:1px solid var(--line); border-radius:6px;
+  background:var(--bg); color:var(--fg); cursor:pointer; }
+button:hover:not(:disabled) { border-color:var(--link); }
+button:disabled { opacity:.5; cursor:default; }
+button.primary { background:var(--link); border-color:var(--link); color:#fff; }
+button.danger:hover:not(:disabled) { border-color:#cf222e; color:#cf222e; }
+#brand { display:flex; align-items:center; gap:6px; }
+#brand button { padding:2px 8px; font-size:12px; }
+#bar { display:flex; align-items:center; gap:8px; margin:0 auto 12px; max-width:1100px; flex-wrap:wrap; }
+#bar[hidden] { display:none; }
+#bar-title { font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:40%; }
+#bar-status { font-size:13px; }
+#bar-status.dirty { color:#bf8700; }
+#bar-status.error { color:#cf222e; }
+#main.drawing { padding-top:12px; padding-bottom:12px; }
+#main.drawing #bar { max-width:none; }
+.excalidraw-live { height:calc(100vh - 80px); min-height:420px; border:1px solid var(--line); border-radius:8px; overflow:hidden; }
+.md-editor { width:100%; height:calc(100vh - 170px); min-height:300px; padding:12px; border:1px solid var(--line); border-radius:8px;
+  background:var(--bg); color:var(--fg); font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; resize:vertical; tab-size:4; }
+.binary-note a { color:var(--link); }

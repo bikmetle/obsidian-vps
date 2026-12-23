@@ -13,7 +13,7 @@ cfg = {"peers": [
   {"type": "storage", "name": "vault-files", "group": "vault",
    "baseDir": "./data/vault/",
    "scanOfflineChanges": False,           # first start must only PULL; never push the (empty) folder state
-   "ignore": ["**/.git/**"]},
+   "ignore": ["**/.git/**", "**/*.websave.tmp"]},
 ]}
 print(json.dumps(cfg, indent=2))
 PY
