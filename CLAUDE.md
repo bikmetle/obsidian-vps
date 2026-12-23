@@ -117,8 +117,8 @@ The web UI is **read-only**. The only thing that may change notes is the courier
 
 ## MCP for a kanban folder (`mcp/courier-mcp.mjs`)
 
-- Local stdio MCP server (Node, no dependencies) for an agent working `Projects/courier` (`COURIER_DIR`; board = subfolders `todo/ doing/ blocked/ done/`,
-  see `courier_tasks.base`). Tools: `add_todo(title, body)` -> `todo/`; `list_doing`, `read_doing(name)`; `move_doing(name, to: done|blocked, comment?)`.
+- Local stdio MCP server (Node, no dependencies) for an agent working `Projects/courier` (`COURIER_DIR`; board = subfolders `todo/ doing/ blocked/ done/`, documentation in `docs/`,
+  see `courier_tasks.base`). Tools: `add_todo(title, body)` -> `todo/`; `list_doing`, `read_doing(name)`; `move_doing(name, to: done|blocked, comment?)`; `list_docs`, `read_doc(name)` (subfolders of `docs/` included).
   Nothing else is exposed (no read of todo/done, no delete, no edit of existing notes except the appended comment).
 - It logs in to the public notes-api with `NOTES_WEB_USER` / `NOTES_WEB_PASSWORD` (+ `NOTES_URL`, default `https://labhealth.pro`), so it gets the server's guards:
   trash copies, sync queue to the devices, 409 on collisions. It does NOT touch files on the host.

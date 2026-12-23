@@ -1,15 +1,16 @@
 #!/usr/bin/env node
-// MCP server (stdio) that lets an agent work a kanban folder in the notes vault:
+// MCP server (stdio) that lets an agent work a kanban folder in the notes vault and read its docs:
 //   <DIR>/todo   - agent may ADD notes
 //   <DIR>/doing  - agent may LIST and READ notes, and MOVE them to done / blocked
 //   <DIR>/done, <DIR>/blocked - move targets only
+//   <DIR>/docs   - agent may LIST and READ notes, subfolders included
 // It talks to the notes-api over HTTPS with the scoped courier login (the normal web login is read-only), so every guard (session, vault-confined paths,
 // trash copies of old versions, sync queue to the Obsidian devices) applies. The server only lets this login change notes in Projects/courier.
 // No dependencies: needs Node >= 18.
 //
 // Env: NOTES_WEB_USER, NOTES_WEB_PASSWORD (required)
 //      NOTES_URL    default https://labhealth.pro
-//      COURIER_DIR  default Projects/courier   (vault-relative folder that holds todo/ doing/ done/ blocked/)
+//      COURIER_DIR  default Projects/courier   (vault-relative folder that holds todo/ doing/ done/ blocked/ docs/)
 
 const BASE = (process.env.NOTES_URL || "https://labhealth.pro").replace(/\/+$/, "");
 const DIR = (process.env.COURIER_DIR || "Projects/courier").replace(/^\/+|\/+$/g, "");
@@ -63,6 +64,19 @@ async function getText(path) {
   return { text: await res.text(), version: res.headers.get("X-Version") };
 }
 
+// Markdown notes under a folder, named relative to it.
+async function listNotes(folder, { recursive = false } = {}) {
+  const res = await api("GET", "/notes/api/index");
+  if (!res.ok) await fail(res, "index failed");
+  const prefix = `${folder}/`;
+  return (await res.json()).files
+    .filter((f) => f.p.startsWith(prefix) && /\.md$/i.test(f.p))
+    .map((f) => ({ name: f.p.slice(prefix.length), bytes: f.s, modified: new Date(f.m).toISOString() }))
+    .filter((n) => recursive || !n.name.includes("/"));
+}
+
+const listing = (rows, empty) => text(rows.length ? JSON.stringify(rows, null, 2) : empty);
+
 // ---- names -----------------------------------------------------------------------------------------------------
 // Free text -> a safe file name (for new notes).
 function fileNameFromTitle(title) {
@@ -84,6 +98,17 @@ function existingName(name) {
   let n = String(name || "").trim();
   if (!n) throw new Error("name is required");
   if (/[\\/\x00]/.test(n) || n.startsWith(".") || n.includes("..")) throw new Error("name must be a plain file name from list_doing");
+  if (!/\.md$/i.test(n)) n += ".md";
+  return n;
+}
+
+// A path given by the agent for a doc: relative to docs/, may name subfolders, must stay inside it.
+function docPath(name) {
+  let n = String(name || "").trim();
+  if (!n) throw new Error("name is required");
+  if (/[\\\x00]/.test(n) || n.split("/").some((part) => !part || part.startsWith("."))) {
+    throw new Error("name must be a path from list_docs");
+  }
   if (!/\.md$/i.test(n)) n += ".md";
   return n;
 }
@@ -120,13 +145,7 @@ const tools = {
     description: `List the notes currently in ${DIR}/doing (file name, size, last modified).`,
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
     async run() {
-      const res = await api("GET", "/notes/api/index");
-      if (!res.ok) await fail(res, "index failed");
-      const prefix = `${DIR}/doing/`;
-      const rows = (await res.json()).files
-        .filter((f) => f.p.startsWith(prefix) && !f.p.slice(prefix.length).includes("/") && /\.md$/i.test(f.p))
-        .map((f) => ({ name: f.p.slice(prefix.length), bytes: f.s, modified: new Date(f.m).toISOString() }));
-      return text(rows.length ? JSON.stringify(rows, null, 2) : "No notes in doing.");
+      return listing(await listNotes(`${DIR}/doing`), "No notes in doing.");
     },
   },
 
@@ -140,6 +159,28 @@ const tools = {
     },
     async run({ name }) {
       const { text: t } = await getText(`${DIR}/doing/${existingName(name)}`);
+      return text(t);
+    },
+  },
+
+  list_docs: {
+    description: `List the project documentation notes in ${DIR}/docs, subfolders included (path inside docs, size, last modified).`,
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    async run() {
+      return listing(await listNotes(`${DIR}/docs`, { recursive: true }), "No notes in docs.");
+    },
+  },
+
+  read_doc: {
+    description: `Read the full text of one documentation note in ${DIR}/docs. Use a name returned by list_docs.`,
+    inputSchema: {
+      type: "object",
+      properties: { name: { type: "string", description: "Path inside docs, e.g. 'Deploy.md' or 'api/Auth.md'." } },
+      required: ["name"],
+      additionalProperties: false,
+    },
+    async run({ name }) {
+      const { text: t } = await getText(`${DIR}/docs/${docPath(name)}`);
       return text(t);
     },
   },

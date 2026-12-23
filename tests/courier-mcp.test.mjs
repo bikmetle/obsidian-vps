@@ -64,9 +64,9 @@ after(() => { mcp?.kill(); api?.kill(); proxy?.close(); fs.rmSync(tmp, { recursi
 
 const out = (r) => r.result.content[0].text;
 
-test("lists exactly the four tools", async () => {
+test("lists exactly the six tools", async () => {
   const r = await rpc("tools/list", {});
-  assert.deepEqual(r.result.tools.map((t) => t.name).sort(), ["add_todo", "list_doing", "move_doing", "read_doing"]);
+  assert.deepEqual(r.result.tools.map((t) => t.name).sort(), ["add_todo", "list_docs", "list_doing", "move_doing", "read_doc", "read_doing"]);
 });
 
 test("add_todo creates a note, sanitises the title, refuses duplicates", async () => {
@@ -87,6 +87,24 @@ test("list_doing / read_doing see only doing", async () => {
     assert.ok(r.result.isError, bad);
   }
   assert.ok((await call("read_doing", { name: "nope.md" })).result.isError);
+});
+
+test("list_docs / read_doc see only docs, subfolders included", async () => {
+  assert.equal(out(await call("list_docs")), "No notes in docs.");
+  fs.mkdirSync(note("Projects/courier/docs/api"), { recursive: true });
+  fs.writeFileSync(note("Projects/courier/docs/Deploy.md"), "how to deploy");
+  fs.writeFileSync(note("Projects/courier/docs/api/Auth.md"), "how to log in");
+  fs.writeFileSync(note("Projects/courier/docs/picture.png"), "not a note");
+  const names = JSON.parse(out(await call("list_docs"))).map((x) => x.name).sort();
+  assert.deepEqual(names, ["Deploy.md", "api/Auth.md"]);
+  assert.equal(out(await call("read_doc", { name: "Deploy" })), "how to deploy");
+  assert.equal(out(await call("read_doc", { name: "api/Auth.md" })), "how to log in");
+  for (const bad of ["../courier-notes.md", "api/../../courier-notes.md", "/etc/passwd", "api//Auth", ".hidden", "..\\x", ""]) {
+    const r = await call("read_doc", { name: bad });
+    assert.ok(r.result.isError, bad);
+    assert.doesNotMatch(out(r), /keep out/);
+  }
+  assert.ok((await call("read_doc", { name: "nope.md" })).result.isError);
 });
 
 test("move_doing: to done, to blocked with comment, bad target, collision, missing", async () => {
