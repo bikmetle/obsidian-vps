@@ -3,8 +3,8 @@
 //   <DIR>/todo   - agent may ADD notes
 //   <DIR>/doing  - agent may LIST and READ notes, and MOVE them to done / blocked
 //   <DIR>/done, <DIR>/blocked - move targets only
-// It talks to the notes-api over HTTPS with the normal web login, so every guard (session, vault-confined paths,
-// trash copies of old versions, sync queue to the Obsidian devices) applies exactly as for a human in the web UI.
+// It talks to the notes-api over HTTPS with the scoped courier login (the normal web login is read-only), so every guard (session, vault-confined paths,
+// trash copies of old versions, sync queue to the Obsidian devices) applies. The server only lets this login change notes in Projects/courier.
 // No dependencies: needs Node >= 18.
 //
 // Env: NOTES_WEB_USER, NOTES_WEB_PASSWORD (required)

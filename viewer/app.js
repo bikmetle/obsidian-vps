@@ -1,6 +1,6 @@
-// Notes viewer/editor for the synced vault.
-//  * Reads: nginx JSON autoindex + static files under files/ (read-only, session cookie from the /notes/login page).
-//  * Writes: the notes-api service under api/ (same session, optimistic concurrency, server-side trash).
+// Read-only notes viewer for the synced vault.
+//  * Reads: nginx JSON autoindex + static files under files/ (session cookie from the /notes/login page).
+//  * api/ is used only for login/logout, the Bases index and share links; nothing here changes a note.
 //  * Markdown is sanitized with DOMPurify and the page runs under a strict CSP (no inline script).
 (() => {
   'use strict';
@@ -20,55 +20,43 @@
     if ((e.ctrlKey || e.metaKey) && e.key === '\\') { e.preventDefault(); setSide(!document.body.classList.contains('side-hidden')); }
   });
   try { if (localStorage.getItem(sideKey)) setSide(true); } catch {}
-  const bar = { root: $('#bar'), title: $('#bar-title'), status: $('#bar-status'),
-    edit: $('#b-edit'), save: $('#b-save'), close: $('#b-close'), rename: $('#b-rename'), del: $('#b-delete'), share: $('#b-share') };
+  const bar = { root: $('#bar'), title: $('#bar-title'), status: $('#bar-status'), share: $('#b-share') };
   const enc = (p) => p.split('/').map(encodeURIComponent).join('/');
   const IMG = /\.(png|jpe?g|gif|svg|webp|avif|bmp)$/i;
   const EXCALI = /\.excalidraw\.md$/i;
-  const EDITABLE = /\.(md|txt|canvas|base)$/i;                  // keep in sync with TEXT_EXT in notes-api/server.py
   const SHAREABLE = /\.(md|txt|png|jpe?g|gif|webp|avif|bmp)$/i;   // keep in sync with share_kind() in notes-api/server.py
   const BINARY = /\.(pdf|docx?|xlsx?|ods|odt|odp|pptx?|zip|7z|rar|gz|mp3|m4a|wav|ogg|mp4|mov|mkv|webm|epub|sqlite|bin)$/i;
   const dirCache = new Map();
 
   // ---------------------------------------------------------------- state
-  const state = { path: null, kind: null, version: null, dirty: false, editing: false, handle: null, area: null, status: '', statusKind: '' };
-  const isDirty = () => state.dirty;
+  const state = { path: null, kind: null, handle: null, status: '', statusKind: '' };
 
   // ---------------------------------------------------------------- session
   // A 401 from any request means the login session is gone: go to the sign-in page and come back to this note afterwards.
-  // Not while there are unsaved edits (they'd be lost): errText() then tells the user to sign in from another tab.
   let leaving = false;
   const loginUrl = () => '/notes/login?next=' + encodeURIComponent(location.pathname + location.search) + location.hash;
   const realFetch = window.fetch.bind(window);
   window.fetch = async (...args) => {
     const r = await realFetch(...args);
-    if (r.status === 401 && !leaving && !state.dirty) { leaving = true; location.assign(loginUrl()); }
+    if (r.status === 401 && !leaving) { leaving = true; location.assign(loginUrl()); }
     return r;
   };
   $('#logout').addEventListener('click', async () => {
-    if (state.dirty && !confirm('You have unsaved changes. Log out anyway?')) return;
     leaving = true;
     try { await realFetch('api/auth/logout', { method: 'POST', credentials: 'same-origin', headers: { 'X-Requested-With': 'notes-viewer' } }); } catch { /* cookie expires anyway */ }
     location.assign('/notes/login');
   });
 
   function setStatus(text, kind) { state.status = text || ''; state.statusKind = kind || ''; renderBar(); }
-  function setDirty(d) { state.dirty = d; if (d) { state.status = 'Unsaved changes'; state.statusKind = 'dirty'; } renderBar(); }
 
   function renderBar() {
-    const k = state.kind;
     bar.root.hidden = !state.path;
     bar.title.textContent = state.path ? state.path.split('/').pop() : '';
     bar.title.title = state.path || '';
     bar.status.textContent = state.status;
     bar.status.className = 'muted ' + state.statusKind;
-    const drawing = k === 'drawing';
-    bar.edit.hidden = !(k === 'text' && !state.editing && EDITABLE.test(state.path || ''));
-    bar.save.hidden = !(state.editing || drawing);
-    bar.save.disabled = drawing ? false : !state.dirty;
-    bar.close.hidden = !state.editing;
     bar.share.hidden = !(state.path && SHAREABLE.test(state.path) && !EXCALI.test(state.path));
-    main.classList.toggle('drawing', drawing);
+    main.classList.toggle('drawing', state.kind === 'drawing');
   }
 
   // ---------------------------------------------------------------- api client
@@ -80,36 +68,7 @@
     if (!r.ok) { let j = null; try { j = await r.json(); } catch { /* not json */ } throw new ApiError(r.status, j); }
     return r;
   }
-  const fileUrl = (p) => 'api/file?path=' + encodeURIComponent(p);
-  async function apiGet(path) {
-    const r = await api('GET', fileUrl(path));
-    return { bytes: await r.arrayBuffer(), version: r.headers.get('X-Version') };
-  }
-  async function apiGetText(path) {
-    const { bytes, version } = await apiGet(path);
-    return { text: new TextDecoder('utf-8').decode(bytes), version };
-  }
-  async function apiPut(path, body, cond) {     // cond: { ifMatch } | { create: true }
-    const headers = cond.create ? { 'If-None-Match': '*' } : { 'If-Match': cond.ifMatch };
-    return (await api('PUT', fileUrl(path), { body, headers })).json();
-  }
-  async function apiDelete(path, version) { return (await api('DELETE', fileUrl(path), { headers: { 'If-Match': version } })).json(); }
-  async function apiMove(from, to) {
-    return (await api('POST', 'api/move', { body: JSON.stringify({ from, to }), headers: { 'Content-Type': 'application/json' } })).json();
-  }
-  // Save with conflict handling: if the file changed on the server since we loaded it, ask before overwriting.
-  async function putWithConflict(path, body, version) {
-    try { return await apiPut(path, body, { ifMatch: version }); }
-    catch (e) {
-      if (e.status === 409 && e.body.reason === 'conflict') {
-        if (!confirm('"' + path.split('/').pop() + '" was changed somewhere else (e.g. synced from another device) since you opened it.\n\n' +
-                     'OK = overwrite it with your version (the other version is kept in the server trash)\nCancel = keep editing')) return null;
-        return await apiPut(path, body, { ifMatch: e.body.version });
-      }
-      throw e;
-    }
-  }
-  const errText = (e) => e instanceof ApiError ? (e.status === 401 ? 'Session expired: sign in again in another tab, then retry' : e.message) : String(e.message || e);
+  const errText = (e) => String(e.message || e);
 
   // ---------------------------------------------------------------- tree
   async function list(dir) {            // dir: '' or 'a/b/' (decoded)
@@ -167,16 +126,6 @@
       await toggle(row.parentElement, row, dir, true);
       ul = row.parentElement.querySelector(':scope > ul');
     }
-  }
-
-  async function refreshTree() {        // after create / rename / delete: re-read folders, keep the open ones open
-    const open = [...tree.querySelectorAll('div.dir.open')].map((d) => d.dataset.path);
-    dirCache.clear();
-    const ul = document.createElement('ul');
-    tree.replaceChildren(ul);
-    await fill(ul, '');
-    for (const d of open.sort((a, b) => a.length - b.length)) await reveal(d + '/x');
-    if (state.path) markActive(state.path);
   }
 
   function markActive(path) {
@@ -248,8 +197,6 @@
 
   const MIME = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif',
                  svg: 'image/svg+xml', webp: 'image/webp', avif: 'image/avif', bmp: 'image/bmp' };
-  const EXT = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp', 'image/avif': 'avif', 'image/bmp': 'bmp' };
-
   async function loadVaultImage(name, notePath) {   // [[wikilink]] -> data URL (same folder, vault root, then by name)
     const base = notePath.includes('/') ? notePath.slice(0, notePath.lastIndexOf('/') + 1) : '';
     const tryPaths = name.includes('/') ? [name] : [base + name, name];
@@ -271,24 +218,6 @@
     return { dataURL, mimeType };
   }
 
-  function dataUrlBytes(dataURL) {         // (fetch() of data: URLs is blocked by our CSP)
-    const b64 = dataURL.slice(dataURL.indexOf(',') + 1);
-    const bin = atob(b64);
-    const out = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-    return out;
-  }
-
-  const stamp = () => { const d = new Date(), p = (n) => String(n).padStart(2, '0');
-    return d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds()); };
-  const rnd = () => Math.random().toString(36).slice(2, 5);
-
-  async function attachmentDir(notePath) {  // where pasted images go: an existing attachment folder next to the note, else the note's folder
-    const dir = notePath.includes('/') ? notePath.slice(0, notePath.lastIndexOf('/') + 1) : '';
-    const sub = (await list(dir)).find((i) => i.type === 'directory' && /^(attachements|attachments|assets|files)$/i.test(i.name));
-    return sub ? dir + sub.name + '/' : dir;
-  }
-
   // ---------------------------------------------------------------- Excalidraw
   let excaliLoaded;
   function loadExcalidraw() {            // ~8 MB bundle: only fetched when a drawing is opened
@@ -301,183 +230,23 @@
         const el = document.createElement('script');
         el.src = 'vendor/excalidraw/excalidraw-render.js';
         el.onload = resolve;
-        el.onerror = () => { excaliLoaded = null; reject(new Error('Could not load the Excalidraw editor')); };
+        el.onerror = () => { excaliLoaded = null; reject(new Error('Could not load the Excalidraw viewer')); };
         document.head.append(el);
       });
     }
     return excaliLoaded;
   }
 
-  // The plugin keeps the shape library in a *.excalidrawlib file; load it into the editor and write changes back.
-  async function loadLibrary() {
-    try {
-      const found = await findByName('local-library.excalidrawlib');
-      if (!found) return null;
-      const { text, version } = await apiGetText(found);
-      const j = JSON.parse(text);
-      const items = j.libraryItems || j.library;
-      if (!Array.isArray(items)) return null;
-      return { path: found, json: j, version, ids: libSig(items) };
-    } catch { return null; }
-  }
-  const libSig = (items) => items.map((i) => (i.id || '') + (i.status || '') + (i.elements ? i.elements.length : 0)).join('|');
-
-  function libraryWriter(lib) {
-    let timer = null, busy = false;
-    return (items) => {
-      if (!lib || libSig(items) === lib.ids) return;                  // the editor reports the initial load too: ignore
-      clearTimeout(timer);
-      timer = setTimeout(async () => {
-        if (busy) return; busy = true;
-        try {
-          const body = JSON.stringify({ ...lib.json, libraryItems: items }, null, '\t');
-          const res = await apiPut(lib.path, body, { ifMatch: lib.version });
-          lib.version = res.version; lib.ids = libSig(items); lib.json = { ...lib.json, libraryItems: items };
-          if (state.kind === 'drawing') setStatus('Library saved', '');
-        } catch (e) { if (state.kind === 'drawing') setStatus('Library not saved: ' + errText(e), 'error'); }
-        finally { busy = false; }
-      }, 1500);
-    };
-  }
-
-  async function openDrawing(path) {
+  async function openDrawing(path, md) {
     doc.innerHTML = '<p class="muted">Loading drawing…</p>';
     await loadExcalidraw();
-    const { text, version } = await apiGetText(path);
-    const lib = await loadLibrary();
-    const dark = false;   // drawings stay on a white canvas whatever the browser theme
     const host = document.createElement('div');
-    host.className = 'excalidraw-live';
+    host.className = 'excalidraw-view';
     doc.replaceChildren(host);
     doc.classList.add('wide');
-    state.kind = 'drawing'; state.version = version;
-    const attach = await attachmentDir(path);
-    state.handle = await window.ExcalidrawEditor.mount(host, text, {
-      dark,
-      loadImage: (n) => loadVaultImage(n, path),
-      libraryItems: lib ? (lib.json.libraryItems || lib.json.library) : undefined,
-      onLibraryChange: libraryWriter(lib),
-      onDirty: (d) => setDirty(d),
-      newImageName: (mime) => 'Pasted image ' + stamp() + rnd() + '.' + (EXT[mime] || 'png'),
-    });
-    state.attach = attach;
-    host.addEventListener('keydown', (e) => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); saveCurrent(); } });
+    state.kind = 'drawing';
+    state.handle = await window.ExcalidrawViewer.mount(host, md, { loadImage: (n) => loadVaultImage(n, path) });
     setStatus(state.handle.count + ' elements', '');
-  }
-
-  async function saveDrawing() {
-    const out = state.handle.save();
-    for (const u of out.uploads) {                                     // pasted images go into the vault first
-      await apiPut(state.attach + u.name, dataUrlBytes(u.dataURL), { create: true });
-    }
-    const res = await putWithConflict(state.path, out.md, state.version);
-    if (!res) return false;
-    state.version = res.version;
-    state.handle.commit(out);
-    if (out.uploads.length) dirCache.clear();
-    setStatus('Saved ' + new Date().toLocaleTimeString(), '');
-    return true;
-  }
-
-  // ---------------------------------------------------------------- text editing
-  async function startEdit() {
-    try {
-      const { text, version } = await apiGetText(state.path);
-      state.version = version; state.editing = true;
-      const ta = document.createElement('textarea');
-      ta.className = 'md-editor'; ta.spellcheck = false; ta.value = text;
-      ta.addEventListener('input', () => setDirty(true));
-      ta.addEventListener('keydown', (e) => {
-        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); saveCurrent(); }
-        if (e.key === 'Tab' && !e.shiftKey && !e.ctrlKey && !e.altKey) {            // tab inserts a tab, it does not leave the field
-          e.preventDefault(); const s = ta.selectionStart; ta.setRangeText('\t', s, ta.selectionEnd, 'end'); setDirty(true);
-        }
-      });
-      state.area = ta; doc.classList.add('wide');
-      doc.replaceChildren(ta); ta.focus();
-      state.dirty = false; setStatus('Editing', '');
-    } catch (e) { setStatus('Could not load for editing: ' + errText(e), 'error'); }
-  }
-
-  async function saveText() {
-    const res = await putWithConflict(state.path, state.area.value, state.version);
-    if (!res) return false;
-    state.version = res.version; state.dirty = false;
-    setStatus('Saved ' + new Date().toLocaleTimeString(), '');
-    return true;
-  }
-
-  async function saveCurrent() {
-    if (!state.path || (!state.editing && state.kind !== 'drawing')) return;
-    setStatus('Saving…', '');
-    try {
-      const ok = state.kind === 'drawing' ? await saveDrawing() : await saveText();
-      if (!ok) setStatus(state.dirty ? 'Unsaved changes' : '', state.dirty ? 'dirty' : '');
-      else renderBar();
-    } catch (e) { setStatus('Save failed: ' + errText(e), 'error'); }
-  }
-
-  async function closeEditor() {
-    if (isDirty() && !confirm('Discard your unsaved changes?')) return;
-    state.dirty = false;
-    await open(state.path, true);
-  }
-
-  // ---------------------------------------------------------------- file operations
-  function guardUnsaved() { return !isDirty() || confirm('You have unsaved changes. Discard them?'); }
-
-  function currentFolder() {
-    return state.path && state.path.includes('/') ? state.path.slice(0, state.path.lastIndexOf('/') + 1) : '';
-  }
-
-  async function createFile(kind) {
-    if (!guardUnsaved()) return;
-    const suggestion = currentFolder() + (kind === 'drawing' ? 'New drawing' : 'Untitled');
-    let name = prompt((kind === 'drawing' ? 'New drawing' : 'New note') + ' — path inside the vault (folders are created if needed):', suggestion);
-    if (!name) return;
-    name = name.trim().replace(/^\/+/, '');
-    if (kind === 'drawing') { if (!EXCALI.test(name)) name = name.replace(/\.md$/i, '').replace(/\.excalidraw$/i, '') + '.excalidraw.md'; }
-    else if (!/\.[A-Za-z0-9]+$/.test(name.split('/').pop())) name += '.md';
-    try {
-      let body = '';
-      if (kind === 'drawing') { await loadExcalidraw(); body = window.ExcalidrawEditor.emptyDrawingMd(); }
-      await apiPut(name, body, { create: true });
-      state.dirty = false;
-      await refreshTree();
-      await reveal(name);
-      state.path = null;                                              // force reopen even if the hash is unchanged
-      const hash = '#/' + enc(name);
-      if (location.hash === hash) await route(); else location.hash = hash;
-    } catch (e) { alert('Could not create "' + name + '": ' + errText(e)); }
-  }
-
-  async function renameCurrent() {
-    if (!state.path || !guardUnsaved()) return;
-    const to = (prompt('Rename / move to (path inside the vault):', state.path) || '').trim().replace(/^\/+/, '');
-    if (!to || to === state.path) return;
-    try {
-      await apiMove(state.path, to);
-      state.dirty = false;
-      await refreshTree(); await reveal(to);
-      state.path = null;
-      location.hash = '#/' + enc(to);
-    } catch (e) { alert('Could not rename: ' + errText(e)); }
-  }
-
-  async function deleteCurrent() {
-    if (!state.path) return;
-    const path = state.path;
-    if (!confirm('Delete "' + path + '"?\n\nIt is removed from every synced device. A copy is kept in the server trash.')) return;
-    try {
-      const { version } = await apiGet(path);                         // delete exactly what exists now
-      await apiDelete(path, version);
-      state.dirty = false; teardown(); state.path = null; state.kind = null;
-      const p = document.createElement('p'); p.className = 'muted'; p.textContent = 'Deleted "' + path + '".';
-      doc.replaceChildren(p);
-      history.replaceState(null, '', location.pathname);
-      renderBar();
-      await refreshTree();
-    } catch (e) { alert('Could not delete: ' + errText(e)); }
   }
 
   // ---------------------------------------------------------------- share links (public, read-only, one file per random URL)
@@ -611,40 +380,22 @@
       loadProps: loadFrontMatter,
       href: (p) => '#/' + enc(p),
       refresh: () => { propsCache.clear(); dirCache.clear(); open(path, true); },
-      notify: (text, kind) => setStatus(text, kind),
-      // Drag & drop on a kanban board. Folder grouping moves the file; property grouping rewrites that one front-matter line.
-      // A stale version (someone edited the note meanwhile) is refused, never overwritten.
-      async moveCard({ rec, kind, key, toKey, none }) {
-        if (kind === 'folder') {
-          const to = (toKey ? toKey + '/' : '') + rec.path.split('/').pop();
-          await apiMove(rec.path, to);
-          propsCache.delete(rec.path); dirCache.clear(); refreshTree();
-          return { path: to };
-        }
-        const { text, version } = await apiGetText(rec.path);
-        const next = window.Bases.setFrontMatterValue(text, key, none ? null : toKey);
-        if (next !== text) await apiPut(rec.path, next, { ifMatch: version });
-        propsCache.delete(rec.path);
-        return { props: Object.assign({}, rec.props, { [key]: none ? null : toKey }) };
-      },
     });
   }
 
   // ---------------------------------------------------------------- opening files
   function teardown() {
     if (state.handle) { try { state.handle.unmount(); } catch { /* already gone */ } state.handle = null; }
-    state.area = null; state.editing = false;
     doc.classList.remove('wide');
   }
 
   async function open(path, force) {
     teardown();
-    state.path = path; state.version = null; state.dirty = false; state.status = ''; state.statusKind = '';
+    state.path = path; state.status = ''; state.statusKind = '';
     state.kind = 'text'; renderBar();
     markActive(path);
     doc.innerHTML = '<p class="muted">Loading…</p>';
     try {
-      if (EXCALI.test(path)) { await openDrawing(path); renderBar(); return; }
       if (IMG.test(path)) {
         state.kind = 'binary';
         doc.innerHTML = ''; const img = document.createElement('img'); img.src = FILES + enc(path); doc.append(img); renderBar(); return;
@@ -669,6 +420,12 @@
       }
       if (!r.ok) { state.kind = null; doc.innerHTML = ''; const p = document.createElement('p'); p.className = 'muted';
         p.textContent = 'Could not open ' + path + ' (' + r.status + ')'; doc.append(p); renderBar(); return; }
+      if (EXCALI.test(path)) {
+        document.title = path.split('/').pop().replace(EXCALI, '') + ' · Notes';
+        await openDrawing(path, await r.text());
+        renderBar();
+        return;
+      }
       document.title = path.split('/').pop().replace(/\.md$/i, '') + ' · Notes';
       renderMarkdown(path, await r.text());
       renderBar();
@@ -679,27 +436,16 @@
     main.scrollTop = 0;
   }
 
-  let shownHash = location.hash;
   async function route() {
     const m = location.hash.match(/^#\/(.+)$/);
     if (!m) return;
     const path = decodeURIComponent(m[1]);
-    if (path !== state.path && !guardUnsaved()) { history.replaceState(null, '', shownHash); return; }   // stay where we are
-    shownHash = location.hash;
     await reveal(path);
     await open(path);
   }
 
   // ---------------------------------------------------------------- wiring
-  bar.edit.addEventListener('click', startEdit);
-  bar.save.addEventListener('click', saveCurrent);
-  bar.close.addEventListener('click', closeEditor);
   bar.share.addEventListener('click', () => openShare());
-  bar.rename.addEventListener('click', renameCurrent);
-  bar.del.addEventListener('click', deleteCurrent);
-  $('#new-note').addEventListener('click', () => createFile('note'));
-  $('#new-drawing').addEventListener('click', () => createFile('drawing'));
-  window.addEventListener('beforeunload', (e) => { if (isDirty()) { e.preventDefault(); e.returnValue = ''; } });
 
   filter.addEventListener('input', () => {
     const q = filter.value.toLowerCase();

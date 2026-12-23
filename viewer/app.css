@@ -57,13 +57,10 @@ button.danger:hover:not(:disabled) { border-color:#cf222e; color:#cf222e; }
 #bar[hidden] { display:none; }
 #bar-title { font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:40%; }
 #bar-status { font-size:13px; }
-#bar-status.dirty { color:#bf8700; }
 #bar-status.error { color:#cf222e; }
 #main.drawing { padding-top:12px; padding-bottom:12px; }
 #main.drawing #bar { max-width:none; }
-.excalidraw-live { height:calc(100vh - 80px); min-height:420px; border:1px solid var(--line); border-radius:8px; overflow:hidden; }
-.md-editor { width:100%; height:calc(100vh - 170px); min-height:300px; padding:12px; border:1px solid var(--line); border-radius:8px;
-  background:var(--bg); color:var(--fg); font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; resize:vertical; tab-size:4; }
+.excalidraw-view { height:calc(100vh - 80px); min-height:420px; border:1px solid var(--line); border-radius:8px; overflow:hidden; }
 .binary-note a { color:var(--link); }
 
 /* ---- Bases: kanban / table ---- */
@@ -87,7 +84,7 @@ button.danger:hover:not(:disabled) { border-color:#cf222e; color:#cf222e; }
 .bk-value { background:var(--side); border:1px solid var(--line); border-radius:4px; padding:0 5px; }
 .bk-empty { color:var(--muted); font-size:13px; text-align:center; padding:8px; }
 .bk-more { font-size:12px; }
-.bk-more[hidden] { display:none; }
+.bk-more[hidden], .bk-empty[hidden] { display:none; }
 .bk-col.collapsed { width:44px !important; min-width:44px !important; }
 .bk-col.collapsed .bk-cards { display:none; }
 .bk-col.collapsed .bk-head { flex-direction:column; border-bottom:0; padding:10px 4px; }
@@ -97,14 +94,6 @@ button.danger:hover:not(:disabled) { border-color:#cf222e; color:#cf222e; }
 .bk-table th, .bk-table td { border:1px solid var(--line); padding:4px 10px; text-align:left; }
 .bk-table th { position:sticky; top:0; background:var(--side); }
 .bk-table a { color:var(--link); }
-
-/* kanban drag & drop */
-.bk-card[draggable="true"] { cursor:grab; }
-.bk-card.dragging { opacity:.45; }
-.bk-card.pending { opacity:.6; pointer-events:none; }
-.bk-board.dragging-any .bk-col { transition:outline-color .1s; outline:2px dashed transparent; outline-offset:-2px; }
-.bk-board.dragging-any .bk-col.bk-drop { outline-color:var(--link); background:color-mix(in srgb, var(--link) 8%, var(--side)); }
-.bk-empty[hidden], .bk-more[hidden] { display:none; }
 
 /* ---- collapsible sidebar ---- */
 #side-show { position:fixed; top:8px; left:8px; z-index:20; padding:2px 9px; font-size:15px; line-height:1.4; opacity:.55; box-shadow:0 1px 4px rgba(0,0,0,.15); }

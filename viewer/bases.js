@@ -398,49 +398,6 @@
     catch { return { props: {}, complete: true, error: true }; }
   }
 
-  // ------------------------------------------------------------------ moving cards
-  // Which grouping can be changed by dragging a card?  file.folder -> move the file; a plain note property -> edit its value.
-  function movableProp(prop) {
-    const p = String(prop || '');
-    if (p === 'file.folder') return { kind: 'folder' };
-    const key = p.replace(/^note\./, '');
-    if (/^(file|formula)\./.test(p) || !/^[A-Za-z_][\w-]*$/.test(key)) return null;
-    return { kind: 'prop', key };
-  }
-
-  const YAML_WORDS = new Set(['true', 'false', 'yes', 'no', 'on', 'off', 'null', '~', 'y', 'n']);
-  function yamlScalar(v) {                                   // a string value, quoted only when plain YAML would change its meaning
-    const t = String(v);
-    if (/^[A-Za-z_\u0400-\u04FF][\w\u0400-\u04FF .\/-]*$/.test(t) && !/\s$/.test(t) && !YAML_WORDS.has(t.toLowerCase())) return t;
-    return JSON.stringify(t);
-  }
-
-  // Set (or, with value === null, empty) one top-level scalar property in a note's front matter, touching nothing else.
-  // Throws when the property holds a list/map/multi-line value (we will not guess how to rewrite those).
-  function setFrontMatterValue(text, key, value) {
-    const nl = text.includes('\r\n') ? '\r\n' : '\n';
-    const line = value == null ? key + ':' : key + ': ' + yamlScalar(value);
-    const open = /^---[ \t]*\r?\n/.exec(text);
-    if (!open) return '---' + nl + line + nl + '---' + nl + nl + text;
-    const rest = text.slice(open[0].length);
-    const close = /(^|\r?\n)---[ \t]*(\r?\n|$)/.exec(rest);
-    if (!close) throw new Error('front matter is not closed');
-    const fmEnd = close.index + (close[1] ? close[1].length : 0);          // offset of the closing --- line
-    const fm = rest.slice(0, close.index);                                  // front matter body without its last newline
-    const lines = fm === '' ? [] : fm.split(/\r?\n/);
-    const re = new RegExp('^' + key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ':(.*)$');
-    const i = lines.findIndex((l) => re.test(l));
-    if (i >= 0) {
-      const cur = re.exec(lines[i])[1].trim();
-      const next = lines[i + 1];
-      if (/^[|>\[{&*!]/.test(cur) || (next !== undefined && /^[ \t]+\S|^- /.test(next)) || (cur === '' && next !== undefined && /^[ \t]*- /.test(next))) {
-        throw new Error('"' + key + '" is a list or multi-line value; edit it in the note');
-      }
-      lines[i] = line;
-    } else lines.push(line);
-    return open[0] + lines.join(nl) + (fm === '' && !lines.length ? '' : nl) + rest.slice(fmEnd);
-  }
-
   // ------------------------------------------------------------------ rendering (browser only)
   const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
 
@@ -465,12 +422,9 @@
   function renderKanban(host, base, view, sel, hooks) {
     const warnings = new Set(sel.warnings); const warn = (m) => warnings.add(m);
     const g = groupKanban(base, view, sel.rows, sel.now, warn);
-    const mover = hooks.moveCard ? movableProp(g.prop) : null;
     const board = el('div', 'bk-board');
     const width = Number(view.columnWidth) || 280;
     const BATCH = 150;                                       // big columns render in batches to keep the page responsive
-    const ctrls = [];
-    let drag = null;                                         // { rec, from, card }
 
     const refreshCol = (c) => {
       c.count.textContent = String(c.rows.length);
@@ -478,23 +432,8 @@
       c.empty.hidden = c.rows.length > 0;
     };
 
-    function makeCard(rec, c) {
-      const card = renderCard(base, view, rec, hooks, sel.now, warn);
-      if (mover) {
-        card.draggable = true;
-        card.addEventListener('dragstart', (e) => {
-          drag = { rec, from: c.ref.cur(rec), card };
-          card.classList.add('dragging'); board.classList.add('dragging-any');
-          e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', rec.path);
-        });
-        card.addEventListener('dragend', () => { card.classList.remove('dragging'); board.classList.remove('dragging-any'); ctrls.forEach((x) => x.el.classList.remove('bk-drop')); drag = null; });
-      }
-      return card;
-    }
-
     for (const col of g.columns) {
-      const c = { key: col.key, none: col.none, rows: col.rows.slice(), shown: 0, cards: new Map() };
-      c.ref = { cur: (rec) => ctrls.find((x) => x.rows.includes(rec)) };
+      const c = { rows: col.rows, shown: 0 };
       c.el = el('section', 'bk-col'); c.el.style.width = width + 'px'; c.el.style.minWidth = width + 'px';
       const head = el('header', 'bk-head');
       const label = col.none ? 'No value' : (g.prop === 'file.folder' ? col.key.split('/').pop() : col.key);
@@ -502,48 +441,20 @@
       c.count = el('span', 'bk-count', '0');
       head.append(title, c.count);
       c.body = el('div', 'bk-cards');
-      c.empty = el('div', 'bk-empty', mover ? 'Drop cards here' : 'Empty');
+      c.empty = el('div', 'bk-empty', 'Empty');
       c.more = el('button', 'bk-more'); c.more.type = 'button';
       c.showMore = () => {
-        for (const r of c.rows.slice(c.shown, c.shown + BATCH)) { const card = makeCard(r, c); c.cards.set(r, card); c.body.insertBefore(card, c.more); }
+        for (const r of c.rows.slice(c.shown, c.shown + BATCH)) c.body.insertBefore(renderCard(base, view, r, hooks, sel.now, warn), c.more);
         c.shown = Math.min(c.rows.length, c.shown + BATCH); refreshCol(c);
       };
       c.more.addEventListener('click', c.showMore);
       c.body.append(c.empty, c.more); c.showMore();
       head.addEventListener('click', () => c.el.classList.toggle('collapsed'));
       if (g.collapsedSeed.has(col.key)) c.el.classList.add('collapsed');
-      c.el.append(head, c.body); board.append(c.el); ctrls.push(c);
-
-      if (mover) {
-        const droppable = () => drag && drag.from !== c && !(mover.kind === 'folder' && c.none);
-        c.el.addEventListener('dragover', (e) => { if (droppable()) { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; c.el.classList.add('bk-drop'); } });
-        c.el.addEventListener('dragleave', (e) => { if (!c.el.contains(e.relatedTarget)) c.el.classList.remove('bk-drop'); });
-        c.el.addEventListener('drop', async (e) => {
-          c.el.classList.remove('bk-drop');
-          if (!droppable()) return;
-          e.preventDefault();
-          const { rec, from, card } = drag;
-          card.classList.add('pending');
-          try {
-            const res = await hooks.moveCard({ rec, prop: g.prop, kind: mover.kind, key: mover.key, toKey: c.key, none: c.none, fromKey: from.key });
-            // success: update the record and move the card between the columns
-            from.rows.splice(from.rows.indexOf(rec), 1); from.cards.delete(rec);
-            if (res && res.path) { rec.path = res.path; rec.folder = res.path.includes('/') ? res.path.slice(0, res.path.lastIndexOf('/')) : ''; }
-            if (res && res.props) rec.props = res.props;
-            const a = card.querySelector('a.bk-title'); a.href = hooks.href(rec.path); a.title = rec.path;
-            from.shown = Math.max(0, from.shown - 1);
-            c.rows.unshift(rec); c.cards.set(rec, card); c.shown += 1;
-            c.body.insertBefore(card, c.body.children[1]);                      // right after the placeholder, i.e. at the top
-            refreshCol(from); refreshCol(c);
-            hooks.notify && hooks.notify('Moved "' + rec.name + '" to ' + (c.none ? 'No value' : label), '');
-          } catch (err) {
-            hooks.notify && hooks.notify('Could not move "' + rec.name + '": ' + (err && err.message || err), 'error');
-          } finally { card.classList.remove('pending'); }
-        });
-      }
+      c.el.append(head, c.body); board.append(c.el);
     }
     host.append(board);
-    return [...warnings].concat(mover ? [] : []);
+    return [...warnings];
   }
 
   function renderTable(host, base, view, sel, hooks) {
@@ -587,7 +498,7 @@
       if (active !== i) return;                                                  // user switched view meanwhile
       body.replaceChildren();
       const type = String(view.type || 'table');
-      const info = el('div', 'bk-info muted', sel.rows.length + ' note' + (sel.rows.length === 1 ? '' : 's') + (hooks.moveCard && type === 'kanban' && movableProp(((view.groupBy || {}).property) || 'file.folder') ? ' · drag cards between columns to move them' : ' · read-only'));
+      const info = el('div', 'bk-info muted', sel.rows.length + ' note' + (sel.rows.length === 1 ? '' : 's'));
       const wrap = el('div', 'bk-wrap');
       let warns = [];
       if (type === 'kanban') warns = renderKanban(wrap, base, view, sel, hooks);
@@ -600,6 +511,6 @@
     await show(0);
   }
 
-  const api = { movableProp, setFrontMatterValue, parseBase, parseFrontMatter, compile, evaluate, evalFilter, selectRows, groupKanban, sortRows, display, getProp, render, withProps, NEED_PROPS };
+  const api = { parseBase, parseFrontMatter, compile, evaluate, evalFilter, selectRows, groupKanban, sortRows, display, getProp, render, withProps, NEED_PROPS };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.Bases = api;
 })(typeof window !== 'undefined' ? window : globalThis);

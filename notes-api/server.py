@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""Tiny write API for the notes vault (stdlib only).
+"""Tiny API for the notes vault (stdlib only). Read-only for the web; only the courier MCP can change notes.
 
-Sits behind nginx on https://<host>/notes/api/ and is the ONLY thing that writes to the vault from the web.
+Sits behind nginx on https://<host>/notes/api/ and is the ONLY thing that writes to the vault.
+Writes: create / update / move of .md notes, only for a scoped user (the courier MCP) and only inside WRITE_DIR
+(Projects/courier). The main web user can not change anything, and there is no delete.
 Login: a normal page (/notes/login) posts user + password to /notes/api/auth/login; on success a signed, HttpOnly session
 cookie is set. Every other /notes/api/ route needs that cookie (nginx also uses /notes/api/auth/check as auth_request
 for the static viewer and the raw files). Credentials live in a scrypt-hashed file outside git (see AUTH_FILE).
 Design rules:
   * Never reachable without nginx: binds to localhost and requires the shared secret header nginx adds.
   * CSRF: mutations need a same-site Origin + a custom header (forces a CORS preflight cross-origin).
-  * Optimistic concurrency: PUT/DELETE need If-Match: <sha256 of what the client loaded>
+  * Optimistic concurrency: PUT needs If-Match: <sha256 of what the client loaded>
     (or If-None-Match: * to create). A stale version gets 409 and nothing is written.
-  * Nothing is destroyed: overwritten/deleted files are first copied to the trash dir (outside the vault).
+  * Nothing is destroyed: overwritten files are first copied to the trash dir (outside the vault).
   * Paths are confined to the vault root: no '..', no dotfiles, no symlinks.
 
 Share links: /notes/api/share(s) (need a session) create / list / revoke a random token for ONE file or ONE folder
@@ -26,7 +28,7 @@ SECRET = os.environ.get("NOTES_API_SECRET", "")
 ALLOWED_HOSTS = {h.strip().lower() for h in os.environ.get("NOTES_ALLOWED_HOSTS", "labhealth.pro").split(",") if h.strip()}
 KEEP_VERSIONS = int(os.environ.get("NOTES_KEEP_VERSIONS", "30"))
 MAX_TEXT = 20 * 1024 * 1024
-MAX_IMAGE = 15 * 1024 * 1024
+WRITE_DIR = "Projects/courier"      # the only folder of the vault that can be changed
 QUEUE = os.environ.get("NOTES_SYNC_QUEUE", "")  # spool dir read by the bridge; empty = bridge watches the folder itself
 TMP_SUFFIX = ".websave.tmp"  # the sync bridge ignores this pattern
 SHARES_FILE = os.environ.get("NOTES_SHARES_FILE", "/shares/shares.json")  # {token: {"path", "created"}}; outside the vault
@@ -35,7 +37,6 @@ AUTH_FILE = os.environ.get("NOTES_AUTH_FILE", "/auth/auth.json")  # {"user", "sa
 SESSION_DAYS = int(os.environ.get("NOTES_SESSION_DAYS", "30"))
 COOKIE = "notes_session"
 
-TEXT_EXT = {".md", ".txt", ".canvas", ".base", ".excalidraw", ".excalidrawlib"}
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp"}
 IMAGE_MIME = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
               ".webp": "image/webp", ".avif": "image/avif", ".bmp": "image/bmp"}
@@ -212,24 +213,16 @@ def sha256_file(path):
     return h.hexdigest()
 
 
-def stash(full, rel, kind):
-    """Copy a file into the trash (outside the vault) before it is changed or removed."""
-    ts = time.strftime("%Y%m%d-%H%M%S")
-    if kind == "prev":
-        dest_dir = os.path.join(TRASH, "versions", rel)
-        dest = os.path.join(dest_dir, ts)
-    else:
-        dest_dir = os.path.join(TRASH, "deleted", ts, os.path.dirname(rel))
-        dest = os.path.join(dest_dir, os.path.basename(rel))
+def stash(full, rel):
+    """Copy a file into the trash (outside the vault) before it is overwritten; keeps the newest N versions."""
+    dest_dir = os.path.join(TRASH, "versions", rel)
     os.makedirs(dest_dir, exist_ok=True)
-    shutil.copy2(full, dest)
-    if kind == "prev":                       # keep only the newest N versions per file
-        olds = sorted(os.listdir(dest_dir))
-        for name in olds[:-KEEP_VERSIONS]:
-            try:
-                os.remove(os.path.join(dest_dir, name))
-            except OSError:
-                pass
+    shutil.copy2(full, os.path.join(dest_dir, time.strftime("%Y%m%d-%H%M%S")))
+    for name in sorted(os.listdir(dest_dir))[:-KEEP_VERSIONS]:
+        try:
+            os.remove(os.path.join(dest_dir, name))
+        except OSError:
+            pass
 
 
 def ensure_parent_dirs(full):
@@ -334,17 +327,14 @@ def op_share_revoke(token):
 
 
 def shares_repath(src, dst):
-    """A file was renamed/moved/deleted through the API: keep its links pointing at it (dst) or drop them (dst None)."""
+    """A file was moved through the API: keep its share links pointing at it."""
     try:
         data = shares_load()
         changed = False
         for token in list(data):
             if data[token].get("path") == src:
                 changed = True
-                if dst is None:
-                    del data[token]
-                else:
-                    data[token]["path"] = dst
+                data[token]["path"] = dst
         if changed:
             shares_save(data)
     except (RuntimeError, OSError) as e:          # the file operation already happened; don't report it as failed
@@ -498,11 +488,9 @@ def enqueue(op, rel):
 
 def op_put(rel, data, if_match, if_none_match):
     full, parts = resolve(rel)
-    ext = ext_of(parts[-1])
-    is_image = ext in IMAGE_EXT
-    if ext not in TEXT_EXT and not is_image:
-        raise ApiError(415, "file type not allowed: " + (ext or "(none)"))
-    if len(data) > (MAX_IMAGE if is_image else MAX_TEXT):
+    if ext_of(parts[-1]) != ".md":
+        raise ApiError(415, "only .md notes can be written")
+    if len(data) > MAX_TEXT:
         raise ApiError(413, "too large")
     if not if_match and not if_none_match:
         raise ApiError(428, "If-Match or If-None-Match: * is required")
@@ -518,11 +506,9 @@ def op_put(rel, data, if_match, if_none_match):
         current = sha256_file(full)
         if current != if_match:
             raise ApiError(409, "file changed since you loaded it", reason="conflict", version=current)
-    if is_image and exists:
-        raise ApiError(409, "images are never overwritten")
     ensure_parent_dirs(full)
     if exists:
-        stash(full, "/".join(parts), "prev")
+        stash(full, "/".join(parts))
     tmp = full + TMP_SUFFIX
     with open(tmp, "wb") as f:
         f.write(data)
@@ -535,22 +521,6 @@ def op_put(rel, data, if_match, if_none_match):
     return {"version": hashlib.sha256(data).hexdigest(), "size": st.st_size, "mtime": st.st_mtime}
 
 
-def op_delete(rel, if_match):
-    full, parts = resolve(rel, must_exist=True)
-    if not os.path.isfile(full):
-        raise ApiError(404, "not a file")
-    if not if_match:
-        raise ApiError(428, "If-Match is required")
-    current = sha256_file(full)
-    if current != if_match:
-        raise ApiError(409, "file changed since you loaded it", reason="conflict", version=current)
-    stash(full, "/".join(parts), "deleted")
-    os.remove(full)
-    enqueue("delete", "/".join(parts))
-    shares_repath("/".join(parts), None)
-    return {"deleted": "/".join(parts)}
-
-
 def op_move(src_rel, dst_rel):
     src, sp = resolve(src_rel, must_exist=True)
     dst, dp = resolve(dst_rel)
@@ -558,8 +528,8 @@ def op_move(src_rel, dst_rel):
         raise ApiError(404, "not a file")
     if os.path.lexists(dst):
         raise ApiError(409, "destination already exists")
-    if ext_of(sp[-1]) != ext_of(dp[-1]) and not dp[-1].lower().endswith(".excalidraw.md"):
-        raise ApiError(400, "keep the same file extension")
+    if ext_of(sp[-1]) != ".md" or ext_of(dp[-1]) != ".md":
+        raise ApiError(415, "only .md notes can be moved")
     ensure_parent_dirs(dst)
     os.rename(src, dst)
     shares_repath("/".join(sp), "/".join(dp))
@@ -615,6 +585,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         scope = split_rel(self.principal)
         if parts[:len(scope)] != scope or len(parts) <= len(scope):
             raise ApiError(403, "outside your folder")
+
+    def need_writer(self, rel):
+        """Changing a note: scoped users only (never the web login), inside both their folder and WRITE_DIR."""
+        if self.principal == "full":
+            raise ApiError(403, "the web login is read-only")
+        self.need_scope(rel)
+        parts, allowed = split_rel(rel), split_rel(WRITE_DIR)
+        if parts[:len(allowed)] != allowed or len(parts) <= len(allowed):
+            raise ApiError(403, "only %s can be changed" % WRITE_DIR)
 
     def need_full(self):
         if self.principal != "full":
@@ -734,17 +713,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.send_json(200, idx)
             elif route == "/notes/api/file" and method == "PUT":
                 rel = self.query_path()
-                self.need_scope(rel)
+                self.need_writer(rel)
                 data = self.read_body(MAX_TEXT)
                 with LOCK:
                     res = op_put(rel, data, self.headers.get("If-Match", "").strip('"'),
                                  self.headers.get("If-None-Match", "").strip() == "*")
-                self.send_json(200, res)
-            elif route == "/notes/api/file" and method == "DELETE":
-                rel = self.query_path()
-                self.need_full()          # scoped users can read, create, edit and move, but not delete
-                with LOCK:
-                    res = op_delete(rel, self.headers.get("If-Match", "").strip('"'))
                 self.send_json(200, res)
             elif route == "/notes/api/shares" and method == "GET":
                 self.need_full()
@@ -763,8 +736,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.send_json(200, res)
             elif route == "/notes/api/move" and method == "POST":
                 body = json.loads(self.read_body(4096) or b"{}")
-                self.need_scope(body.get("from"))
-                self.need_scope(body.get("to"))
+                self.need_writer(body.get("from"))
+                self.need_writer(body.get("to"))
                 with LOCK:
                     res = op_move(body.get("from"), body.get("to"))
                 self.send_json(200, res)

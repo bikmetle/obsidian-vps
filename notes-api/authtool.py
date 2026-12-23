@@ -6,8 +6,8 @@ usage: python3 notes-api/authtool.py OUTFILE            (user and password come 
                                                           else you are asked; the password is never taken from argv)
 
        python3 notes-api/authtool.py OUTFILE --scoped FOLDER
-           Add (or replace) an extra user that can only read / create / edit / move files inside FOLDER of the vault
-           (e.g. Projects/courier); no delete, no share links, no web viewer. OUTFILE must already exist (main user).
+           Add (or replace) an extra user that can only read files inside FOLDER of the vault (e.g. Projects/courier), and
+           create / update / move .md notes there if FOLDER is inside the server's WRITE_DIR; no delete, no share links, no web viewer. OUTFILE must already exist (main user).
            Name and password come from NOTES_SCOPED_USER / NOTES_SCOPED_PASSWORD (else asked). Only that user is logged
            out when its password changes; the main user's sessions are untouched.
 """

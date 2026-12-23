@@ -32,6 +32,8 @@ before(async () => {
   fs.mkdirSync(path.join(tmp, "auth"));
   execFileSync("python3", [path.join(root, "notes-api/authtool.py"), path.join(tmp, "auth/auth.json")],
     { env: { ...process.env, NOTES_WEB_USER: "me", NOTES_WEB_PASSWORD: "pw-test-1234" } });
+  execFileSync("python3", [path.join(root, "notes-api/authtool.py"), path.join(tmp, "auth/auth.json"), "--scoped", "Projects/courier"],
+    { env: { ...process.env, NOTES_SCOPED_USER: "bot", NOTES_SCOPED_PASSWORD: "bot-pw-test-1234" } });
   api = spawn("python3", [path.join(root, "notes-api/server.py")], {
     env: { ...process.env, PORT: String(API_PORT), BIND: "127.0.0.1", NOTES_ROOT: vault, NOTES_TRASH: path.join(tmp, "trash"),
       NOTES_AUTH_FILE: path.join(tmp, "auth/auth.json"), NOTES_SHARES_FILE: path.join(tmp, "shares/shares.json"),
@@ -47,7 +49,7 @@ before(async () => {
   await new Promise((r) => proxy.listen(0, "127.0.0.1", r));
   for (let i = 0; i < 50; i++) { try { await fetch(`http://127.0.0.1:${API_PORT}/`); break; } catch { await new Promise((r) => setTimeout(r, 100)); } }
   mcp = spawn("node", [path.join(root, "mcp/courier-mcp.mjs")], {
-    env: { ...process.env, NOTES_URL: `http://127.0.0.1:${proxy.address().port}`, NOTES_WEB_USER: "me", NOTES_WEB_PASSWORD: "pw-test-1234", COURIER_DIR: "Projects/courier" },
+    env: { ...process.env, NOTES_URL: `http://127.0.0.1:${proxy.address().port}`, NOTES_WEB_USER: "bot", NOTES_WEB_PASSWORD: "bot-pw-test-1234", COURIER_DIR: "Projects/courier" },
   });
   let buf = "";
   mcp.stdout.on("data", (d) => {

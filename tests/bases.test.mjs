@@ -149,39 +149,3 @@ test("display values", () => {
   assert.equal(B.display(null), "");
   assert.equal(B.display(false), "false");
 });
-
-test("movableProp: folder and plain properties only", () => {
-  assert.deepEqual(B.movableProp("file.folder"), { kind: "folder" });
-  assert.deepEqual(B.movableProp("status"), { kind: "prop", key: "status" });
-  assert.deepEqual(B.movableProp("note.status"), { kind: "prop", key: "status" });
-  assert.equal(B.movableProp("file.name"), null);
-  assert.equal(B.movableProp("formula.x"), null);
-  assert.equal(B.movableProp("a b"), null);
-});
-
-test("setFrontMatterValue: replace, insert, create, clear", () => {
-  const set = B.setFrontMatterValue;
-  assert.equal(set("---\nstatus: todo\ntitle: x\n---\nbody\n", "status", "doing"), "---\nstatus: doing\ntitle: x\n---\nbody\n");
-  assert.equal(set("---\ntitle: x\n---\nbody\n", "status", "done"), "---\ntitle: x\nstatus: done\n---\nbody\n");
-  assert.equal(set("body only\n", "status", "todo"), "---\nstatus: todo\n---\n\nbody only\n");
-  assert.equal(set("---\nstatus: todo\n---\nb", "status", null), "---\nstatus:\n---\nb");
-  assert.equal(set("---\n---\nb", "status", "x"), "---\nstatus: x\n---\nb");
-  assert.equal(set("---\nstatus:   \"in progress\"  \n---\nb", "status", "done"), "---\nstatus: done\n---\nb");
-});
-
-test("setFrontMatterValue: keeps CRLF, quotes risky values, leaves similar keys alone", () => {
-  const set = B.setFrontMatterValue;
-  assert.equal(set("---\r\nstatus: todo\r\n---\r\nb\r\n", "status", "done"), "---\r\nstatus: done\r\n---\r\nb\r\n");
-  assert.equal(set("---\nstatus: a\n---\n", "status", "yes"), '---\nstatus: "yes"\n---\n');
-  assert.equal(set("---\nstatus: a\n---\n", "status", "a: b"), '---\nstatus: "a: b"\n---\n');
-  assert.equal(set("---\nstatus_old: a\nstatus: b\n---\n", "status", "c"), "---\nstatus_old: a\nstatus: c\n---\n");
-  assert.equal(set("---\nstatus: a\n---\nstatus: keep\n", "status", "c"), "---\nstatus: c\n---\nstatus: keep\n");
-});
-
-test("setFrontMatterValue: refuses lists, multi-line and unclosed front matter", () => {
-  const set = B.setFrontMatterValue;
-  assert.throws(() => set("---\ntags:\n  - a\n---\n", "tags", "x"), /list or multi-line/);
-  assert.throws(() => set("---\ntags: [a, b]\n---\n", "tags", "x"), /list or multi-line/);
-  assert.throws(() => set("---\nnote: |\n  text\n---\n", "note", "x"), /list or multi-line/);
-  assert.throws(() => set("---\nstatus: a\nbody\n", "status", "x"), /not closed/);
-});

@@ -2,25 +2,27 @@
 
 Self-hosted web access to an Obsidian vault that is synced with the **Self-hosted LiveSync** plugin.
 
-- Read and edit your notes in a browser (`https://<your-domain>/notes/`): markdown, Excalidraw drawings, Bases (kanban/table), images.
+- Read your notes in a browser (`https://<your-domain>/notes/`; read-only): markdown, Excalidraw drawings, Bases (kanban/table), images.
 - Public read-only **share links** for single files (`https://<your-domain>/s/<token>`).
-- Everything stays in sync with your Obsidian devices through CouchDB.
+- An MCP server (`mcp/courier-mcp.mjs`) lets an agent create, update and move notes in `Projects/courier`; nothing else can change notes.
+- Changes made on your Obsidian devices show up on the web through CouchDB.
 
 ```
 Obsidian devices ──LiveSync plugin──► nginx (/obsidian/) ──► CouchDB :5984
                                                                   ▲
                                                      livesync-bridge (Docker)
                                                                   ▼
-                              ~/Notes (plain files) ◄──── notes-api (Docker, :8091) ◄── nginx (/notes/api/, /s/)
-                                      ▲                                                       ▲
-                                      └──── nginx (/notes/files/)        static viewer (/notes/) ┘
+                              ~/Notes (plain files) ──── notes-api (Docker, :8091)           ◄── nginx (/notes/api/, /s/)
+                                      ▲                                                               ▲
+                                      └──── nginx (/notes/files/)                static viewer (/notes/) ┘
 ```
 
 | Part | Dir | What it does |
 |---|---|---|
 | CouchDB | not in this repo | Database the Obsidian plugin syncs with |
-| livesync-bridge | `bridge/` | Mirrors CouchDB ⇄ the `~/Notes` folder. Patched so the folder is **not** watched: CouchDB → files is live, files → CouchDB only for files saved through the web UI |
-| notes-api | `notes-api/` | Small stdlib-Python write API (save, create, rename, delete, move, share links). Keeps old versions in a trash folder |
+| livesync-bridge | `bridge/` | Mirrors CouchDB ⇄ the `~/Notes` folder. Patched so the folder is **not** watched: CouchDB → files is live, files → CouchDB only for courier MCP changes |
+| notes-api | `notes-api/` | Small stdlib-Python API (login, Bases index, share links, courier writes). Read-only for the web login |
+| mcp | `mcp/` | Stdio MCP server for the `Projects/courier` kanban folder, using a folder-scoped login |
 | viewer | `viewer/`, `viewer-build/` | Static web UI (vanilla JS). The Excalidraw bundle is built locally, not committed |
 | nginx | `nginx/` | `/notes/` (login page + session cookie), `/notes/api/`, `/notes/files/`, public `/s/` |
 
@@ -206,7 +208,6 @@ reloads. If the test fails it restores the backup. Re-run it after changing `ngi
 ### 7. Check
 
 - Open `https://<your-domain>/notes/`, you are sent to the sign-in page; log in with the web user and see your notes.
-- Edit a note, press **Save** (Ctrl+S): it appears in Obsidian on your devices within a few seconds.
 - Edit a note in Obsidian: it appears in the web view (reload).
 - **Share** on a note creates a public link; **Stop sharing** revokes it.
 
@@ -219,26 +220,46 @@ reloads. If the test fails it restores the backup. Re-run it after changing `ngi
 | Deploy a changed `server.py` / `compose.yaml` | `scp` them (see step 3), then `docker compose up -d notes-api` |
 | Deploy viewer changes | `bash viewer-build/build.sh` (only if the Excalidraw build is needed), then `scp -r viewer/. <host>:obsidian-sync/viewer/` |
 | Deploy `nginx/notes.conf` changes | `scp` it, then `sudo bash ~/obsidian-sync/nginx/install.sh` |
-| Restore an older version / deleted file | copy it back from `~/notes-trash/` (30 versions per file are kept) |
+| Restore an overwritten version | copy it back from `~/notes-trash/versions/` (30 versions per file are kept) |
 
 ## Behaviour worth knowing
 
-- **Sync direction.** CouchDB → `~/Notes` is live. `~/Notes` → CouchDB happens only for changes made through the web UI (notes-api drops a job in
-  `sync-queue/`, the bridge reads it every 500 ms). Files edited by hand over ssh never reach your devices.
-- **Safety.** Saves need `If-Match` (stale versions get 409 and the UI asks). Overwritten and deleted files go to `~/notes-trash/`.
-  Paths are confined to the vault (no `..`, dotfiles or symlinks) and only note/drawing/image types are allowed.
-- **Excalidraw.** `*.excalidraw.md` notes open in a full editor and are saved in the Obsidian plugin's format.
-- **Bases.** `*.base` files render read-only as kanban/table; cards can be dragged between columns (desktop).
-- **Share links.** One link per file, serves the current saved version, follows renames/deletes done in the web UI. Tokens live in
-  `~/obsidian-sync/shares/shares.json` (outside the vault, mode 600). There is no rate limit on `/s/`; the 256-bit token is the protection.
+- **Writes.** The web UI is read-only. Only a folder-scoped user (the MCP) can create, update and move `.md` notes, only in `Projects/courier`
+  (`WRITE_DIR` in `server.py`); there is no delete. Overwritten versions go to `~/notes-trash/`. Files edited by hand over ssh never reach your devices.
+- **Excalidraw.** `*.excalidraw.md` notes open in a view-only canvas (pan / zoom).
+- **Bases.** `*.base` files render as kanban/table.
+- **Share links.** One link per file or folder, serves the current synced version. Links follow MCP moves; a target renamed or deleted on a device
+  404s until you revoke the link, and a new file at the same path is served by the old link again. Tokens live in `~/obsidian-sync/shares/shares.json` (outside the vault, mode 600).
+  There is no rate limit on `/s/`; the 256-bit token is the protection.
 - A note whose chunks are missing in CouchDB makes the bridge log `Corrupted document`; run "Verify and repair" in the plugin on a device that has it.
+
+## Upgrading an install that had web editing
+
+Only the API and the viewer changed; the bridge, `compose.yaml` and nginx need no action.
+
+```bash
+bash viewer-build/build.sh
+scp notes-api/server.py <host>:obsidian-sync/notes-api/
+scp -r viewer/.         <host>:obsidian-sync/viewer/
+ssh <host> 'cd ~/obsidian-sync && docker compose restart notes-api'
+```
+
+## The courier MCP
+
+```bash
+# on your machine: add the folder-scoped user to a copy of the host's auth.json, then copy it back
+NOTES_SCOPED_USER=... NOTES_SCOPED_PASSWORD=... python3 notes-api/authtool.py <auth.json copy> --scoped Projects/courier
+claude mcp add courier -s user -e NOTES_URL=https://<your-domain> -e NOTES_WEB_USER=<scoped user> -e NOTES_WEB_PASSWORD=... \
+    -- node <repo>/mcp/courier-mcp.mjs
+```
 
 ## Tests
 
 ```bash
 python3 tests/test_notes_api.py
 node --test tests/bases.test.mjs
-FIXTURES=<dir with *.excalidraw.md files> node --test tests/excalidraw-md.test.mjs   # fixtures are not in the repo
+node --test tests/courier-mcp.test.mjs
+node --test tests/excalidraw-md.test.mjs      # run viewer-build/build.sh first; FIXTURES=<dir> adds real drawings
 ```
 
 ## Security notes

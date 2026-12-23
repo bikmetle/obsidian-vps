@@ -1,7 +1,7 @@
 {
   "name": "viewer-build",
   "private": true,
-  "description": "Builds viewer/vendor/excalidraw (SVG renderer for Obsidian Excalidraw notes). Output is git-ignored.",
+  "description": "Builds viewer/vendor/excalidraw (view-only canvas for Obsidian Excalidraw notes). Output is git-ignored.",
   "type": "module",
   "scripts": { "build": "bash build.sh", "test": "node --test ../tests/" },
   "dependencies": {
