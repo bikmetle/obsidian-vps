@@ -10,8 +10,8 @@
 - Sync backend: pre-existing CouchDB 3.5 on `127.0.0.1:5984` (port closed by ufw), exposed to the Obsidian
   Self-hosted LiveSync plugin at `https://labhealth.pro/obsidian/` (nginx, CORS in `/opt/couchdb/etc/local.d/99-obsidian-cors.ini`).
 - Files on disk: `/home/bikmetle/Notes` (group `www-data`, mode 2750) — filled by livesync-bridge (CouchDB <-> files).
-- Web view: `https://labhealth.pro/notes/`, nginx basic auth (`/etc/nginx/.htpasswd-notes`, credentials in `.env`:
-  `NOTES_WEB_USER` / `NOTES_WEB_PASSWORD`). Static viewer in `viewer/` is deployed to `/home/bikmetle/obsidian-sync/viewer/`;
+- Web view: `https://labhealth.pro/notes/`, protected by a normal login page (`/notes/login`, session cookie; no browser basic-auth popup).
+  Credentials in `.env`: `NOTES_WEB_USER` / `NOTES_WEB_PASSWORD`; see "Login" below. Static viewer in `viewer/` is deployed to `/home/bikmetle/obsidian-sync/viewer/`;
   nginx location block is `nginx/notes.conf` (inserted into `/etc/nginx/sites-available/labhealth.pro` by `nginx/install.sh`).
 - The nginx site file holds the main app too; `nginx/install.sh` backs it up and runs `nginx -t` before reload.
 - Bridge: `livesync-bridge` (Docker, `/home/bikmetle/obsidian-sync/`, compose in `bridge/compose.yaml`, source cloned at commit
@@ -29,12 +29,31 @@
   `scp -r viewer/. hostkey:/home/bikmetle/obsidian-sync/viewer/`. After editing `nginx/notes.conf`, scp it and re-run
   `sudo bash ~/obsidian-sync/nginx/install.sh` on the host (replaces the block, backs up the site file, `nginx -t` before reload).
 
+## Login (session cookie, replaces nginx basic auth)
+
+- `viewer/login/` is the public sign-in page (`/notes/login`, assets at `/notes/login-assets/`); it POSTs JSON to `/notes/api/auth/login`.
+  notes-api checks user + password (scrypt hash) and sets `notes_session` (HMAC-signed, HttpOnly, Secure, SameSite=Lax, Path=/notes, 30 days;
+  `NOTES_SESSION_DAYS`). `POST /notes/api/auth/logout` clears it (sidebar **Log out** button).
+- nginx (`nginx/notes.conf`): `/notes/` and `/notes/files/` use `auth_request /notes/_auth` (internal -> notes-api `/notes/api/auth/check`);
+  no session = 302 to `/notes/login` for pages, plain 401 for files. `/notes/api/` is checked by notes-api itself (401 JSON). No
+  `WWW-Authenticate` header is sent anywhere. The viewer (`app.js`) wraps `fetch` so any 401 redirects to the login page (not while an
+  editor has unsaved changes; then the error says to sign in from another tab). `login.js` only follows `next` paths under `/notes/`.
+- Credentials file: `~/obsidian-sync/auth/auth.json` (mode 600, git-ignored, mounted read-only at `/auth`): `{user, salt, hash, session_key}`.
+  Create / change it with `NOTES_WEB_USER=... NOTES_WEB_PASSWORD=... python3 notes-api/authtool.py <out>` (e.g. source `.env`, write locally,
+  `scp` to `hostkey:obsidian-sync/auth/auth.json`; never print the password). Changing the password, or replacing `session_key`, logs every
+  browser out (sessions are signed with both). Sessions are stateless: logout only drops the cookie of that browser.
+- Brute force: 5 failed logins / 15 min per client IP (`X-Real-IP` from nginx) and 40 / 15 min overall, then 429; a failed login also sleeps 0.5 s.
+- Deploy: `mkdir -p ~/obsidian-sync/auth`, scp `auth.json`, `server.py`, `compose.yaml`, `nginx/notes.conf`, `nginx/install.sh`,
+  `viewer/.` (new `login/`, `index.html`, `app.js`, `app.css`); `docker compose up -d notes-api`; `sudo bash ~/obsidian-sync/nginx/install.sh`
+  (no htpasswd argument any more; `/etc/nginx/.htpasswd-notes` is unused and can be deleted).
+- Tests: `python3 tests/test_notes_api.py` covers login, throttling, expiry, tampering, password change.
+
 ## Editing from the web (notes-api + editors)
 
-- After the nginx login the viewer can edit: markdown/text notes (textarea + Save, Ctrl+S), create/rename/delete files, and open
+- After login the viewer can edit: markdown/text notes (textarea + Save, Ctrl+S), create/rename/delete files, and open
   `*.excalidraw.md` in the full Excalidraw editor (toolbar, properties panel, library from `local-library.excalidrawlib`, paste images).
 - Writes go through `notes-api/server.py` (stdlib Python, container `notes-api` in `bridge/compose.yaml`, `127.0.0.1:8091`,
-  reached at `/notes/api/` via nginx). Guards: nginx basic auth + shared secret header (`~/obsidian-sync/.api-secret`, `.api.env`,
+  reached at `/notes/api/` via nginx). Guards: login session + shared secret header (`~/obsidian-sync/.api-secret`, `.api.env`,
   substituted into nginx by `nginx/install.sh`; never in git), `X-Requested-With` + same-origin `Origin` check, vault-confined paths
   (no `..`, dotfiles or symlinks), allowed types only (md txt canvas base excalidraw excalidrawlib + images create-only), size limits.
 - Optimistic concurrency: PUT/DELETE need `If-Match: <sha256 loaded>`; a stale version gets 409 and the UI asks before overwriting.
@@ -76,13 +95,13 @@
   each other (`[[wikilinks]]`, relative links) and embedded images load, all confined to that folder. Vault root can't be shared.
   The dialog also lists all links with **Stop sharing** (revokes immediately). Drawings (`*.excalidraw*`), `.canvas` and `.base` are never served.
   In a *file* share, wiki links and images that are not `data:` are dropped.
-- Backend: `notes-api` (`/notes/api/share` POST/DELETE, `/notes/api/shares` GET behind basic auth; public `GET /s/<token>` page, `/s/<token>/raw`,
+- Backend: `notes-api` (`/notes/api/share` POST/DELETE, `/notes/api/shares` GET need a session; public `GET /s/<token>` page, `/s/<token>/raw`,
   and for folders `/s/<token>/list` + `/s/<token>/raw?path=<file in folder>`, the path validated like any vault path: no `..`, dotfiles, symlinks).
   Tokens live in `~/obsidian-sync/shares/shares.json` (mode 600, mounted at `/shares`, git-ignored, outside the vault; folder records have
   `"type": "folder"`). One link per file/folder; it serves the *current saved* content, follows file renames done in the web UI, and is dropped
   when the file is deleted in the web UI (folders can't be renamed/deleted there; a vanished folder just 404s until revoked).
   A damaged `shares.json` fails closed (500). Public routes still require nginx's secret header + host.
-- nginx (`nginx/notes.conf`): `location ^~ /s/` (GET only, no basic auth) and `/s-assets/` (share.js/css + the two vendor libs only).
+- nginx (`nginx/notes.conf`): `location ^~ /s/` (GET only, no login) and `/s-assets/` (share.js/css + the two vendor libs only).
   Deploy: scp `server.py`, `compose.yaml`, `nginx/notes.conf`, `viewer/{index.html,app.js,app.css}`, `viewer/share/*`; `mkdir -p ~/obsidian-sync/shares`;
   `docker compose up -d notes-api`; `sudo bash ~/obsidian-sync/nginx/install.sh` (only when nginx/notes.conf changed).
 - No rate limit on `/s/` (would need an http-level `limit_req_zone`); the 256-bit token is the protection.

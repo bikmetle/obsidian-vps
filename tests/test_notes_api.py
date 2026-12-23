@@ -1,14 +1,29 @@
-import hashlib, http.client, importlib.util, json, os, shutil, sys, tempfile, threading, unittest, http.server
+import hashlib, http.client, time, importlib.util, json, os, shutil, sys, tempfile, threading, unittest, http.server
 
 TMP = tempfile.mkdtemp()
 ROOT, TRASH = os.path.join(TMP, "vault"), os.path.join(TMP, "trash")
 os.makedirs(ROOT)
 SHARES = os.path.join(TMP, "shares", "shares.json")
-os.environ.update(NOTES_SHARES_FILE=SHARES, NOTES_ROOT=ROOT, NOTES_TRASH=TRASH, NOTES_API_SECRET="s" * 32, NOTES_ALLOWED_HOSTS="example.test", NOTES_KEEP_VERSIONS="3")
+os.environ.update(NOTES_SHARES_FILE=SHARES, NOTES_ROOT=ROOT, NOTES_TRASH=TRASH, NOTES_AUTH_FILE=os.path.join(TMP, "auth", "auth.json"), NOTES_API_SECRET="s" * 32, NOTES_ALLOWED_HOSTS="example.test", NOTES_KEEP_VERSIONS="3")
 spec = importlib.util.spec_from_file_location("server", os.path.join(os.path.dirname(__file__), "..", "notes-api", "server.py"))
 server = importlib.util.module_from_spec(spec); spec.loader.exec_module(server)
 
-H = {"Host": "example.test", "X-Notes-Secret": "s" * 32, "X-Requested-With": "notes-viewer", "Origin": "https://example.test"}
+import secrets as _secrets
+
+
+def write_auth(user="me", password="correct horse"):
+    os.makedirs(os.path.dirname(server.AUTH_FILE), exist_ok=True)
+    salt = _secrets.token_hex(16)
+    with open(server.AUTH_FILE, "w") as f:
+        json.dump({"user": user, "salt": salt, "hash": server.password_hash(password, salt), "session_key": _secrets.token_hex(32)}, f)
+    os.utime(server.AUTH_FILE, ns=(time.time_ns(), time.time_ns()))   # mtime is the cache key
+
+
+write_auth()
+SESSION = server.session_make(server.auth_config())
+H = {"Host": "example.test", "X-Notes-Secret": "s" * 32, "X-Requested-With": "notes-viewer", "Origin": "https://example.test",
+     "Cookie": "notes_session=" + SESSION}
+NO_SESSION = {k: v for k, v in H.items() if k != "Cookie"}
 sha = lambda b: hashlib.sha256(b).hexdigest()
 
 
@@ -164,6 +179,85 @@ class T(unittest.TestCase):
         self.assertEqual(self.req("GET", "/notes/api/nope")[0], 404)
 
     # -- index (Bases) -----------------------------------------------------------------------------
+    # ---------------------------------------------------------------- login / sessions
+    def test_api_needs_session(self):
+        q = "/notes/api/file?path=a.md"
+        for method, url in (("GET", q), ("GET", "/notes/api/index"), ("GET", "/notes/api/shares"), ("POST", "/notes/api/share"),
+                            ("PUT", q), ("DELETE", q), ("POST", "/notes/api/move")):
+            self.assertEqual(self.req(method, url, b"{}", {"If-None-Match": "*"}, base=NO_SESSION)[0], 401, url)
+        bad = ["", "notes_session=", "notes_session=junk", "notes_session=" + SESSION[:-1] + ("0" if SESSION[-1] != "0" else "1")]
+        for c in bad:
+            self.assertEqual(self.req("GET", "/notes/api/index", base=dict(H, Cookie=c))[0], 401, c)
+        # still fine with the cookie among others
+        self.assertEqual(self.req("GET", "/notes/api/index", base=dict(H, Cookie="a=b; notes_session=" + SESSION + "; c=d"))[0], 200)
+
+    def test_expired_and_foreign_sessions(self):
+        cfg = server.auth_config()
+        old = server.session_make(cfg, now=time.time() - 40 * 86400)
+        self.assertEqual(self.req("GET", "/notes/api/index", base=dict(H, Cookie="notes_session=" + old))[0], 401)
+        forged_payload = "0123456789abcdef.%d" % (time.time() + 86400)
+        forged = forged_payload + "." + server.hmac.new(b"x" * 64, forged_payload.encode(), "sha256").hexdigest()
+        self.assertEqual(self.req("GET", "/notes/api/index", base=dict(H, Cookie="notes_session=" + forged))[0], 401)
+
+    def test_auth_check_for_nginx(self):
+        self.assertEqual(self.req("GET", "/notes/api/auth/check")[0], 204)
+        self.assertEqual(self.req("GET", "/notes/api/auth/check", base=NO_SESSION)[0], 401)
+        no_secret = {k: v for k, v in H.items() if k != "X-Notes-Secret"}
+        self.assertEqual(self.req("GET", "/notes/api/auth/check", base=no_secret)[0], 403)
+
+    def test_login_logout(self):
+        body = lambda u, p: json.dumps({"user": u, "password": p}).encode()
+        server.FAIL_PER_IP, server.FAIL_TOTAL = 100, 1000
+        s, js, _, r = self.req("POST", "/notes/api/auth/login", body("me", "correct horse"), base=NO_SESSION)
+        self.assertEqual(s, 200, js)
+        cookie = r.getheader("Set-Cookie")
+        for flag in ("HttpOnly", "Secure", "SameSite=Lax", "Path=/notes"):
+            self.assertIn(flag, cookie)
+        value = cookie.split(";")[0]
+        self.assertEqual(self.req("GET", "/notes/api/index", base=dict(NO_SESSION, Cookie=value))[0], 200)
+        for u, p in (("me", "wrong"), ("other", "correct horse"), ("", ""), ("ME", "correct horse")):
+            s, js, _, r = self.req("POST", "/notes/api/auth/login", body(u, p), base=NO_SESSION)
+            self.assertEqual(s, 401, (u, p)); self.assertIsNone(r.getheader("Set-Cookie"))
+        self.assertEqual(self.req("POST", "/notes/api/auth/login", b"{}", base=NO_SESSION)[0], 400)
+        self.assertEqual(self.req("POST", "/notes/api/auth/login", b'{"user":1,"password":2}', base=NO_SESSION)[0], 400)
+        # CSRF rules apply to login too
+        self.assertEqual(self.req("POST", "/notes/api/auth/login", body("me", "correct horse"), base=dict(NO_SESSION, Origin="https://evil.test"))[0], 403)
+        no_xrw = {k: v for k, v in NO_SESSION.items() if k != "X-Requested-With"}
+        self.assertEqual(self.req("POST", "/notes/api/auth/login", body("me", "correct horse"), base=no_xrw)[0], 403)
+        self.assertIn(self.req("GET", "/notes/api/auth/login")[0], (401, 403, 404))
+        s, _, _, r = self.req("POST", "/notes/api/auth/logout", b"", base=NO_SESSION)
+        self.assertEqual(s, 200); self.assertIn("Max-Age=0", r.getheader("Set-Cookie"))
+
+    def test_login_throttle(self):
+        server._fails.clear(); server._fails_all.clear()
+        server.FAIL_PER_IP, server.FAIL_TOTAL = 3, 1000
+        orig_sleep, server.time.sleep = server.time.sleep, lambda s: None
+        try:
+            body = json.dumps({"user": "me", "password": "nope"}).encode()
+            ip = {"X-Real-IP": "203.0.113.7"}
+            for _ in range(3):
+                self.assertEqual(self.req("POST", "/notes/api/auth/login", body, ip, base=NO_SESSION)[0], 401)
+            self.assertEqual(self.req("POST", "/notes/api/auth/login", body, ip, base=NO_SESSION)[0], 429)
+            good = json.dumps({"user": "me", "password": "correct horse"}).encode()
+            self.assertEqual(self.req("POST", "/notes/api/auth/login", good, ip, base=NO_SESSION)[0], 429)   # even the right password
+            self.assertEqual(self.req("POST", "/notes/api/auth/login", good, {"X-Real-IP": "203.0.113.8"}, base=NO_SESSION)[0], 200)
+        finally:
+            server.time.sleep = orig_sleep; server._fails.clear(); server._fails_all.clear(); server.FAIL_PER_IP, server.FAIL_TOTAL = 5, 40
+
+    def test_password_change_and_missing_auth_file(self):
+        try:
+            write_auth(password="another password")
+            self.assertEqual(self.req("GET", "/notes/api/index")[0], 401)           # old sessions are void
+            s, _, _, r = self.req("POST", "/notes/api/auth/login", json.dumps({"user": "me", "password": "another password"}).encode(), base=NO_SESSION)
+            self.assertEqual(s, 200)
+            os.remove(server.AUTH_FILE)
+            self.assertEqual(self.req("GET", "/notes/api/index", base=dict(NO_SESSION, Cookie=r.getheader("Set-Cookie").split(";")[0]))[0], 401)
+            self.assertEqual(self.req("POST", "/notes/api/auth/login", b'{"user":"me","password":"x"}', base=NO_SESSION)[0], 503)
+        finally:
+            write_auth()
+            self.assertEqual(self.req("POST", "/notes/api/auth/login", b'{"user":"me","password":"correct horse"}', base=NO_SESSION)[0], 200)
+            H["Cookie"] = "notes_session=" + server.session_make(server.auth_config())
+
     def test_index(self):
         def w(rel, data):
             full = os.path.join(ROOT, rel); os.makedirs(os.path.dirname(full), exist_ok=True)
@@ -268,7 +362,6 @@ class T(unittest.TestCase):
         s, js = self.share("<script>x.md")
         page = self.req("GET", "/s/" + js["token"], base=pub)[2]
         self.assertNotIn(b"<script>x", page); self.assertIn(b"&lt;script&gt;x", page)
-
     def test_share_folder(self):
         pub = {"Host": "example.test", "X-Notes-Secret": "s" * 32}
         def w(rel, data=b"x"):

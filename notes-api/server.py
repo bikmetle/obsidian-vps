@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Tiny write API for the notes vault (stdlib only).
 
-Sits behind nginx basic auth on https://<host>/notes/api/ and is the ONLY thing that writes to the vault
-from the web. Design rules:
+Sits behind nginx on https://<host>/notes/api/ and is the ONLY thing that writes to the vault from the web.
+Login: a normal page (/notes/login) posts user + password to /notes/api/auth/login; on success a signed, HttpOnly session
+cookie is set. Every other /notes/api/ route needs that cookie (nginx also uses /notes/api/auth/check as auth_request
+for the static viewer and the raw files). Credentials live in a scrypt-hashed file outside git (see AUTH_FILE).
+Design rules:
   * Never reachable without nginx: binds to localhost and requires the shared secret header nginx adds.
   * CSRF: mutations need a same-site Origin + a custom header (forces a CORS preflight cross-origin).
   * Optimistic concurrency: PUT/DELETE need If-Match: <sha256 of what the client loaded>
@@ -10,10 +13,10 @@ from the web. Design rules:
   * Nothing is destroyed: overwritten/deleted files are first copied to the trash dir (outside the vault).
   * Paths are confined to the vault root: no '..', no dotfiles, no symlinks.
 
-Share links: /notes/api/share(s) (behind basic auth) create / list / revoke a random token for ONE file or ONE folder
+Share links: /notes/api/share(s) (need a session) create / list / revoke a random token for ONE file or ONE folder
 (never the vault root). The public, read-only side is /s/<token> (small HTML page) and /s/<token>/raw (the file); a folder
 share adds /s/<token>/list (its files, recursive) and /s/<token>/raw?path=<file inside the folder>. nginx exposes only /s/
-without basic auth; the token is the only credential, so it is 256 random bits, revocable, and maps to exactly one path.
+without a session; the token is the only credential, so it is 256 random bits, revocable, and maps to exactly one path.
 """
 import hashlib, hmac, html, http.server, json, os, re, secrets, shutil, stat, sys, threading, time, urllib.parse
 
@@ -28,6 +31,9 @@ QUEUE = os.environ.get("NOTES_SYNC_QUEUE", "")  # spool dir read by the bridge; 
 TMP_SUFFIX = ".websave.tmp"  # the sync bridge ignores this pattern
 SHARES_FILE = os.environ.get("NOTES_SHARES_FILE", "/shares/shares.json")  # {token: {"path", "created"}}; outside the vault
 TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{43}")
+AUTH_FILE = os.environ.get("NOTES_AUTH_FILE", "/auth/auth.json")  # {"user", "salt", "hash", "session_key"} from notes-api/authtool.py
+SESSION_DAYS = int(os.environ.get("NOTES_SESSION_DAYS", "30"))
+COOKIE = "notes_session"
 
 TEXT_EXT = {".md", ".txt", ".canvas", ".base", ".excalidraw", ".excalidrawlib"}
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp"}
@@ -36,6 +42,98 @@ IMAGE_MIME = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", 
 SHARE_TEXT_EXT = {".md", ".txt"}          # what a share link can show: notes, plain text and images (no drawings / bases)
 
 LOCK = threading.Lock()
+
+
+# ---------------------------------------------------------------- login / sessions
+_auth_cache = {"mtime": None, "data": None}
+_fails = {}                       # client ip -> [timestamps of recent failed logins]
+_fails_all = []                   # same, all clients together (caps distributed guessing)
+FAIL_WINDOW, FAIL_PER_IP, FAIL_TOTAL = 15 * 60, 5, 40
+SCRYPT = dict(n=2 ** 14, r=8, p=1, maxmem=64 * 1024 * 1024, dklen=32)
+
+
+def auth_config():
+    """The parsed auth file, or None if it is missing / damaged (then nobody can log in and no session is valid)."""
+    try:
+        mtime = os.stat(AUTH_FILE).st_mtime_ns
+        if _auth_cache["mtime"] != mtime:
+            with open(AUTH_FILE) as f:
+                d = json.load(f)
+            for k in ("user", "salt", "hash", "session_key"):
+                if not isinstance(d.get(k), str) or not d[k]:
+                    raise ValueError("auth file: missing " + k)
+            bytes.fromhex(d["salt"]); bytes.fromhex(d["hash"]); bytes.fromhex(d["session_key"])
+            _auth_cache.update(mtime=mtime, data=d)
+        return _auth_cache["data"]
+    except (OSError, ValueError, json.JSONDecodeError) as e:
+        sys.stderr.write("auth file unusable: %r\n" % (e,))
+        return None
+
+
+def password_hash(password, salt_hex):
+    return hashlib.scrypt(password.encode("utf-8"), salt=bytes.fromhex(salt_hex), **SCRYPT).hex()
+
+
+def session_mac(cfg, payload):
+    # keyed with the random session key AND the password hash: changing the password logs every device out
+    key = bytes.fromhex(cfg["session_key"]) + bytes.fromhex(cfg["hash"])
+    return hmac.new(key, payload.encode(), hashlib.sha256).hexdigest()
+
+
+def session_make(cfg, now=None):
+    exp = int(now if now is not None else time.time()) + SESSION_DAYS * 86400
+    payload = "%s.%d" % (secrets.token_hex(8), exp)
+    return payload + "." + session_mac(cfg, payload)
+
+
+def session_valid(cookie_header, now=None):
+    cfg = auth_config()
+    if not cfg or not cookie_header:
+        return False
+    for part in cookie_header.split(";"):
+        name, _, value = part.strip().partition("=")
+        if name != COOKIE:
+            continue
+        m = re.fullmatch(r"([0-9a-f]{16}\.(\d{1,12}))\.([0-9a-f]{64})", value)
+        if m and hmac.compare_digest(session_mac(cfg, m.group(1)), m.group(3)) \
+                and int(m.group(2)) > (now if now is not None else time.time()):
+            return True
+    return False
+
+
+def login_throttled(ip, now):
+    _fails_all[:] = [t for t in _fails_all if now - t < FAIL_WINDOW]
+    mine = _fails[ip] = [t for t in _fails.get(ip, []) if now - t < FAIL_WINDOW]
+    if not mine:
+        _fails.pop(ip, None)
+    return len(mine) >= FAIL_PER_IP or len(_fails_all) >= FAIL_TOTAL
+
+
+def login_check(ip, user, password):
+    """Verify credentials with throttling. Returns a new session cookie value or raises ApiError."""
+    now = time.time()
+    cfg = auth_config()
+    if not cfg:
+        raise ApiError(503, "login is not configured")
+    with LOCK:
+        if login_throttled(ip, now):
+            raise ApiError(429, "Too many failed attempts. Try again in a few minutes.")
+    # always do the (slow) hash and both comparisons, so timing says nothing about which part was wrong
+    ok_pw = hmac.compare_digest(password_hash(password, cfg["salt"]), cfg["hash"])
+    ok_user = hmac.compare_digest(user.encode("utf-8"), cfg["user"].encode("utf-8"))
+    if not (ok_pw and ok_user):
+        with LOCK:
+            _fails.setdefault(ip, []).append(now)
+            _fails_all.append(now)
+        time.sleep(0.5)
+        raise ApiError(401, "Wrong username or password")
+    with LOCK:
+        _fails.pop(ip, None)
+    return session_make(cfg, now)
+
+
+def cookie_header(value, max_age):
+    return "%s=%s; Path=/notes; Max-Age=%d; HttpOnly; Secure; SameSite=Lax" % (COOKIE, value, max_age)
 
 
 class ApiError(Exception):
@@ -464,7 +562,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def check_gate(self, mutating):
+    def check_gate(self, mutating, session=True):
         if not SECRET or not hmac.compare_digest(self.headers.get("X-Notes-Secret", ""), SECRET):
             raise ApiError(403, "forbidden")
         host = (self.headers.get("Host") or "").split(":")[0].lower()
@@ -478,6 +576,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 raise ApiError(403, "bad origin")
             if self.headers.get("Sec-Fetch-Site", "same-origin") not in ("same-origin", "none"):
                 raise ApiError(403, "cross-site request")
+        if session and not session_valid(self.headers.get("Cookie", "")):
+            raise ApiError(401, "login required")
+
+    def client_ip(self):
+        return (self.headers.get("X-Real-IP") or self.client_address[0])[:64]   # set by nginx; trusted after the secret check
 
     def check_public_gate(self):
         """Public share routes: still only reachable through nginx (secret) and the right host; no other checks."""
@@ -546,6 +649,30 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
                 sub = (q.get("path") or [None])[0]
                 self.send_share(pub.group(1), (pub.group(2) or "page").lstrip("/"), sub)
+                return
+            if route == "/notes/api/auth/check" and method == "GET":          # nginx auth_request: 204 = logged in
+                if not SECRET or not hmac.compare_digest(self.headers.get("X-Notes-Secret", ""), SECRET):
+                    raise ApiError(403, "forbidden")
+                if (self.headers.get("Host") or "").split(":")[0].lower() not in ALLOWED_HOSTS:
+                    raise ApiError(403, "bad host")
+                if not session_valid(self.headers.get("Cookie", "")):
+                    raise ApiError(401, "login required")
+                self.send_response(204)
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                return
+            if route == "/notes/api/auth/login" and method == "POST":
+                self.check_gate(mutating=True, session=False)
+                body = json.loads(self.read_body(4096) or b"{}")
+                user, password = body.get("user"), body.get("password")
+                if not isinstance(user, str) or not isinstance(password, str) or len(user) > 256 or len(password) > 1024:
+                    raise ApiError(400, "user and password required")
+                value = login_check(self.client_ip(), user, password)
+                self.send_json(200, {"ok": True}, {"Set-Cookie": cookie_header(value, SESSION_DAYS * 86400)})
+                return
+            if route == "/notes/api/auth/logout" and method == "POST":
+                self.check_gate(mutating=True, session=False)
+                self.send_json(200, {"ok": True}, {"Set-Cookie": cookie_header("", 0)})
                 return
             self.check_gate(mutating=method != "GET")
             if route == "/notes/api/file" and method == "GET":

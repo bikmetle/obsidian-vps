@@ -1,14 +1,11 @@
 #!/bin/bash
 # Run on the VPS as root: installs the /notes location into the labhealth.pro site.
-# usage: sudo bash install.sh [htpasswd-file]   (re-run without args to update the location block)
+# usage: sudo bash install.sh   (re-run to update the location block; login is handled by notes-api, no htpasswd needed)
 set -euo pipefail
 SITE=/etc/nginx/sites-available/labhealth.pro
 SNIPPET=/home/bikmetle/obsidian-sync/nginx/notes.conf
-HTPASS_SRC=${1:-}
 
-if [ -n "$HTPASS_SRC" ]; then
-  install -m 640 -o root -g www-data "$HTPASS_SRC" /etc/nginx/.htpasswd-notes
-fi
+[ -s /home/bikmetle/obsidian-sync/auth/auth.json ] || { echo "missing auth/auth.json (run notes-api/authtool.py first)" >&2; exit 1; }
 
 cp -a "$SITE" "$SITE.bak.$(date +%Y%m%d%H%M%S)"
 SECRET_FILE=/home/bikmetle/obsidian-sync/.api-secret

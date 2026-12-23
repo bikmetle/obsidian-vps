@@ -22,7 +22,7 @@ Obsidian devices ──LiveSync plugin──► nginx (/obsidian/) ──► Cou
 | livesync-bridge | `bridge/` | Mirrors CouchDB ⇄ the `~/Notes` folder. Patched so the folder is **not** watched: CouchDB → files is live, files → CouchDB only for files saved through the web UI |
 | notes-api | `notes-api/` | Small stdlib-Python write API (save, create, rename, delete, move, share links). Keeps old versions in a trash folder |
 | viewer | `viewer/`, `viewer-build/` | Static web UI (vanilla JS). The Excalidraw bundle is built locally, not committed |
-| nginx | `nginx/` | `/notes/` (basic auth), `/notes/api/`, `/notes/files/`, public `/s/` |
+| nginx | `nginx/` | `/notes/` (login page + session cookie), `/notes/api/`, `/notes/files/`, public `/s/` |
 
 ## Requirements
 
@@ -31,7 +31,7 @@ Obsidian devices ──LiveSync plugin──► nginx (/obsidian/) ──► Cou
 - nginx with a working TLS `server` block for your domain (e.g. via certbot)
 - Docker with the compose plugin
 - CouchDB 3.x running on `127.0.0.1:5984`
-- `python3`, `patch`, `git`, `apache2-utils` (for `htpasswd`), `openssl`
+- `python3`, `patch`, `git`, `openssl`
 - ufw/firewall: keep port 5984 closed to the outside; only nginx talks to it
 
 **Your machine**: `ssh`/`scp`/`rsync` access to the VPS, Node.js 20+ and npm (to build the viewer bundle).
@@ -136,8 +136,8 @@ COUCHDB_DB=obsidian
 EOF
 chmod 600 .env
 
-# login for the web UI (basic auth); prompts for the password
-htpasswd -c ~/notes.htpasswd <web-user>
+# login for the web UI: ~/obsidian-sync/auth/auth.json is created from your machine in step 3
+mkdir -p auth && chmod 700 auth
 ```
 
 The nginx worker (`www-data`) must be able to traverse your home directory and read `~/obsidian-sync/viewer` and `~/Notes`
@@ -151,6 +151,12 @@ On your machine, in the repo:
 bash viewer-build/build.sh        # builds viewer/vendor/excalidraw/ (~8 MB, git-ignored)
 
 HOST=<your-host>
+
+# web login: stores user + scrypt hash of the password (never the password) + a random session key
+python3 notes-api/authtool.py /tmp/auth.json          # asks for username / password (or set NOTES_WEB_USER / NOTES_WEB_PASSWORD)
+scp /tmp/auth.json $HOST:obsidian-sync/auth/auth.json && shred -u /tmp/auth.json
+ssh $HOST chmod 600 obsidian-sync/auth/auth.json
+
 scp bridge/compose.yaml          $HOST:obsidian-sync/compose.yaml
 scp bridge/render-config.sh      $HOST:obsidian-sync/
 scp -r bridge/patches            $HOST:obsidian-sync/
@@ -191,15 +197,15 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8091/   # any HTTP ans
 ### 6. nginx
 
 ```bash
-sudo bash ~/obsidian-sync/nginx/install.sh ~/notes.htpasswd
+sudo bash ~/obsidian-sync/nginx/install.sh
 ```
 
-This installs the htpasswd file, backs up your site file (`<site>.bak.<timestamp>`), inserts the Notes blocks with the API secret substituted,
-runs `nginx -t` and reloads. If the test fails it restores the backup. Re-run it without the argument after changing `nginx/notes.conf`.
+This backs up your site file (`<site>.bak.<timestamp>`), inserts the Notes blocks with the API secret substituted, runs `nginx -t` and
+reloads. If the test fails it restores the backup. Re-run it after changing `nginx/notes.conf`. It refuses to run without `auth/auth.json`.
 
 ### 7. Check
 
-- Open `https://<your-domain>/notes/`, log in with the web user and see your notes.
+- Open `https://<your-domain>/notes/`, you are sent to the sign-in page; log in with the web user and see your notes.
 - Edit a note, press **Save** (Ctrl+S): it appears in Obsidian on your devices within a few seconds.
 - Edit a note in Obsidian: it appears in the web view (reload).
 - **Share** on a note creates a public link; **Stop sharing** revokes it.
@@ -237,6 +243,6 @@ FIXTURES=<dir with *.excalidraw.md files> node --test tests/excalidraw-md.test.m
 
 ## Security notes
 
-- Never commit `.env`, `.api.env`, `.api-secret`, `dat/config.json` or `shares/` (all git-ignored).
-- Use strong passwords for the web user and CouchDB; the web UI is exposed to the internet behind basic auth.
+- Never commit `.env`, `.api.env`, `.api-secret`, `dat/config.json`, `auth/` or `shares/` (all git-ignored).
+- Use strong passwords for the web user and CouchDB; the web UI is exposed to the internet behind a login page (failed logins are rate-limited; changing the password logs every browser out).
 - Keep port 5984 and 8091 closed in the firewall; both are bound to localhost only.

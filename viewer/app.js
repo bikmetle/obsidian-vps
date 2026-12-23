@@ -1,6 +1,6 @@
 // Notes viewer/editor for the synced vault.
-//  * Reads: nginx JSON autoindex + static files under files/ (read-only, basic auth).
-//  * Writes: the notes-api service under api/ (same basic auth, optimistic concurrency, server-side trash).
+//  * Reads: nginx JSON autoindex + static files under files/ (read-only, session cookie from the /notes/login page).
+//  * Writes: the notes-api service under api/ (same session, optimistic concurrency, server-side trash).
 //  * Markdown is sanitized with DOMPurify and the page runs under a strict CSP (no inline script).
 (() => {
   'use strict';
@@ -33,6 +33,24 @@
   // ---------------------------------------------------------------- state
   const state = { path: null, kind: null, version: null, dirty: false, editing: false, handle: null, area: null, status: '', statusKind: '' };
   const isDirty = () => state.dirty;
+
+  // ---------------------------------------------------------------- session
+  // A 401 from any request means the login session is gone: go to the sign-in page and come back to this note afterwards.
+  // Not while there are unsaved edits (they'd be lost): errText() then tells the user to sign in from another tab.
+  let leaving = false;
+  const loginUrl = () => '/notes/login?next=' + encodeURIComponent(location.pathname + location.search) + location.hash;
+  const realFetch = window.fetch.bind(window);
+  window.fetch = async (...args) => {
+    const r = await realFetch(...args);
+    if (r.status === 401 && !leaving && !state.dirty) { leaving = true; location.assign(loginUrl()); }
+    return r;
+  };
+  $('#logout').addEventListener('click', async () => {
+    if (state.dirty && !confirm('You have unsaved changes. Log out anyway?')) return;
+    leaving = true;
+    try { await realFetch('api/auth/logout', { method: 'POST', credentials: 'same-origin', headers: { 'X-Requested-With': 'notes-viewer' } }); } catch { /* cookie expires anyway */ }
+    location.assign('/notes/login');
+  });
 
   function setStatus(text, kind) { state.status = text || ''; state.statusKind = kind || ''; renderBar(); }
   function setDirty(d) { state.dirty = d; if (d) { state.status = 'Unsaved changes'; state.statusKind = 'dirty'; } renderBar(); }
@@ -91,7 +109,7 @@
       throw e;
     }
   }
-  const errText = (e) => e instanceof ApiError ? (e.status === 401 ? 'Not logged in' : e.message) : String(e.message || e);
+  const errText = (e) => e instanceof ApiError ? (e.status === 401 ? 'Session expired: sign in again in another tab, then retry' : e.message) : String(e.message || e);
 
   // ---------------------------------------------------------------- tree
   async function list(dir) {            // dir: '' or 'a/b/' (decoded)

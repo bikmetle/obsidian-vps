@@ -31,6 +31,7 @@ services:
       PORT: "8091"
       NOTES_SYNC_QUEUE: /queue
       NOTES_SHARES_FILE: /shares/shares.json
+      NOTES_AUTH_FILE: /auth/auth.json
     env_file:
       - .api.env            # NOTES_API_SECRET=... (mode 600, not in git)
     volumes:
@@ -39,6 +40,7 @@ services:
       - /home/bikmetle/notes-trash:/trash
       - ./sync-queue:/queue
       - ./shares:/shares      # share-link tokens (outside the vault, not in git)
+      - ./auth:/auth:ro       # login: user + scrypt hash + session key, from notes-api/authtool.py (not in git)
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
