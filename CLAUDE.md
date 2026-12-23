@@ -24,6 +24,10 @@ The web UI is **read-only**. The only thing that may change notes is the courier
   is live, files -> CouchDB happens only for paths notes-api drops as jobs into `~/obsidian-sync/sync-queue/` (bridge reads it every 500 ms)
   when the courier MCP creates / updates / moves a note. Manual edits of files in Notes (ssh, scripts) never reach the devices.
   `scanOfflineChanges` is false so a restart never pushes folder state to the DB.
+  Hidden files (Hidden File Sync, enabled per device) are written to Notes too: `includeInternal: [".*", ".*/**"]` on the CouchDB peer;
+  what gets uploaded is decided by each device's ignore rules (`.gitignore` + hidden-file ignore patterns). The web view and notes-api
+  skip dot paths. These files include plugin settings with secrets (e.g. the Telegram bot token), unencrypted. The bridge checkpoint means
+  hidden docs uploaded while `includeInternal` is off are not fetched later without resetting it.
   Logs: `ssh hostkey 'cd ~/obsidian-sync && docker compose logs -f bridge'`.
 - No E2EE / path obfuscation is configured in the LiveSync plugin; if that is ever enabled, set `LIVESYNC_PASSPHRASE` in `.env` and re-render the config.
 - A full DB backup from before the first bridge start is at `/home/bikmetle/backups/` on the host.
