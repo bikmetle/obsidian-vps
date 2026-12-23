@@ -1,0 +1,244 @@
+#!/usr/bin/env node
+// MCP server (stdio) that lets an agent work a kanban folder in the notes vault:
+//   <DIR>/todo   - agent may ADD notes
+//   <DIR>/doing  - agent may LIST and READ notes, and MOVE them to done / blocked
+//   <DIR>/done, <DIR>/blocked - move targets only
+// It talks to the notes-api over HTTPS with the normal web login, so every guard (session, vault-confined paths,
+// trash copies of old versions, sync queue to the Obsidian devices) applies exactly as for a human in the web UI.
+// No dependencies: needs Node >= 18.
+//
+// Env: NOTES_WEB_USER, NOTES_WEB_PASSWORD (required)
+//      NOTES_URL    default https://labhealth.pro
+//      COURIER_DIR  default Projects/courier   (vault-relative folder that holds todo/ doing/ done/ blocked/)
+
+const BASE = (process.env.NOTES_URL || "https://labhealth.pro").replace(/\/+$/, "");
+const DIR = (process.env.COURIER_DIR || "Projects/courier").replace(/^\/+|\/+$/g, "");
+const USER = process.env.NOTES_WEB_USER || "";
+const PASSWORD = process.env.NOTES_WEB_PASSWORD || "";
+const ORIGIN = new URL(BASE).origin;
+const TARGETS = ["done", "blocked"];
+
+// ---- notes-api client ------------------------------------------------------------------------------------------
+let cookie = "";
+
+async function login() {
+  if (!USER || !PASSWORD) throw new Error("NOTES_WEB_USER / NOTES_WEB_PASSWORD are not set for this MCP server");
+  const res = await fetch(BASE + "/notes/api/auth/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Requested-With": "notes-viewer", Origin: ORIGIN },
+    body: JSON.stringify({ user: USER, password: PASSWORD }),
+  });
+  if (!res.ok) throw new Error(`login failed (${res.status})`);
+  const set = res.headers.getSetCookie().find((c) => c.startsWith("notes_session="));
+  if (!set) throw new Error("login gave no session cookie");
+  cookie = set.split(";")[0];
+}
+
+async function api(method, path, { body, headers } = {}, retried = false) {
+  if (!cookie) await login();
+  const res = await fetch(BASE + path, {
+    method,
+    headers: { "X-Requested-With": "notes-viewer", Origin: ORIGIN, Cookie: cookie, ...headers },
+    body,
+  });
+  if (res.status === 401 && !retried) {
+    cookie = "";
+    return api(method, path, { body, headers }, true);
+  }
+  return res;
+}
+
+async function fail(res, what) {
+  let msg = "";
+  try { msg = (await res.json()).error || ""; } catch {}
+  throw new Error(`${what}: ${msg || "HTTP " + res.status} (${res.status})`);
+}
+
+const q = (p) => "path=" + encodeURIComponent(p);
+
+async function getText(path) {
+  const res = await api("GET", "/notes/api/file?" + q(path));
+  if (res.status === 404) throw new Error(`no such note: ${path}`);
+  if (!res.ok) await fail(res, "read failed");
+  return { text: await res.text(), version: res.headers.get("X-Version") };
+}
+
+// ---- names -----------------------------------------------------------------------------------------------------
+// Free text -> a safe file name (for new notes).
+function fileNameFromTitle(title) {
+  let n = String(title || "")
+    .replace(/[\\/:*?"<>|#^\[\]\x00-\x1f]/g, "-")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^\.+/, "")
+    .replace(/[. ]+$/, "")
+    .replace(/\.md$/i, "")
+    .slice(0, 120)
+    .trim();
+  if (!n) throw new Error("title is empty after removing characters that are not allowed in file names");
+  return n + ".md";
+}
+
+// A name given by the agent for an EXISTING note: must be a bare file name, no path tricks.
+function existingName(name) {
+  let n = String(name || "").trim();
+  if (!n) throw new Error("name is required");
+  if (/[\\/\x00]/.test(n) || n.startsWith(".") || n.includes("..")) throw new Error("name must be a plain file name from list_doing");
+  if (!/\.md$/i.test(n)) n += ".md";
+  return n;
+}
+
+// ---- tools -----------------------------------------------------------------------------------------------------
+const text = (s) => ({ content: [{ type: "text", text: s }] });
+
+const tools = {
+  add_todo: {
+    description: `Create a new note in ${DIR}/todo. Fails if a note with the same title already exists there.`,
+    inputSchema: {
+      type: "object",
+      properties: {
+        title: { type: "string", description: "Note title; becomes the file name (<title>.md)." },
+        body: { type: "string", description: "Markdown content of the note (what needs to be done, context, acceptance criteria)." },
+      },
+      required: ["title"],
+      additionalProperties: false,
+    },
+    async run({ title, body }) {
+      const name = fileNameFromTitle(title);
+      const path = `${DIR}/todo/${name}`;
+      const res = await api("PUT", "/notes/api/file?" + q(path), {
+        body: Buffer.from(typeof body === "string" ? body : "", "utf8"),
+        headers: { "If-None-Match": "*", "Content-Type": "text/markdown; charset=utf-8" },
+      });
+      if (res.status === 409) throw new Error(`a todo note named "${name}" already exists`);
+      if (!res.ok) await fail(res, "create failed");
+      return text(`Created todo/${name}`);
+    },
+  },
+
+  list_doing: {
+    description: `List the notes currently in ${DIR}/doing (file name, size, last modified).`,
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    async run() {
+      const res = await api("GET", "/notes/api/index");
+      if (!res.ok) await fail(res, "index failed");
+      const prefix = `${DIR}/doing/`;
+      const rows = (await res.json()).files
+        .filter((f) => f.p.startsWith(prefix) && !f.p.slice(prefix.length).includes("/") && /\.md$/i.test(f.p))
+        .map((f) => ({ name: f.p.slice(prefix.length), bytes: f.s, modified: new Date(f.m).toISOString() }));
+      return text(rows.length ? JSON.stringify(rows, null, 2) : "No notes in doing.");
+    },
+  },
+
+  read_doing: {
+    description: `Read the full text of one note in ${DIR}/doing. Use a name returned by list_doing.`,
+    inputSchema: {
+      type: "object",
+      properties: { name: { type: "string", description: "File name, e.g. 'Fix login.md'." } },
+      required: ["name"],
+      additionalProperties: false,
+    },
+    async run({ name }) {
+      const { text: t } = await getText(`${DIR}/doing/${existingName(name)}`);
+      return text(t);
+    },
+  },
+
+  move_doing: {
+    description: `Move a note from ${DIR}/doing to ${DIR}/done or ${DIR}/blocked. Optionally append a short comment to the note (e.g. the reason it is blocked, or a summary of what was done). Fails if a note with that name already exists in the target.`,
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "File name from list_doing." },
+        to: { type: "string", enum: TARGETS },
+        comment: { type: "string", description: "Optional. Appended to the end of the note under a dated heading." },
+      },
+      required: ["name", "to"],
+      additionalProperties: false,
+    },
+    async run({ name, to, comment }) {
+      if (!TARGETS.includes(to)) throw new Error(`"to" must be one of: ${TARGETS.join(", ")}`);
+      const file = existingName(name);
+      const from = `${DIR}/doing/${file}`;
+      const dest = `${DIR}/${to}/${file}`;
+      const res = await api("POST", "/notes/api/move", {
+        body: JSON.stringify({ from, to: dest }),
+        headers: { "Content-Type": "application/json" },
+      });
+      if (res.status === 404) throw new Error(`no such note in doing: ${file}`);
+      if (res.status === 409) throw new Error(`"${file}" already exists in ${to}; nothing moved`);
+      if (!res.ok) await fail(res, "move failed");
+      let msg = `Moved ${file}: doing -> ${to}`;
+      if (typeof comment === "string" && comment.trim()) {
+        try {
+          const { text: cur, version } = await getText(dest);
+          const stamp = new Date().toISOString().slice(0, 10);
+          const next = cur.replace(/\s*$/, "") + `\n\n## ${to === "done" ? "Done" : "Blocked"} (${stamp})\n\n${comment.trim()}\n`;
+          const put = await api("PUT", "/notes/api/file?" + q(dest), {
+            body: Buffer.from(next, "utf8"),
+            headers: { "If-Match": version, "Content-Type": "text/markdown; charset=utf-8" },
+          });
+          if (!put.ok) await fail(put, "comment failed");
+          msg += " (comment added)";
+        } catch (e) {
+          msg += ` -- but the comment was NOT added: ${e.message}`;
+        }
+      }
+      return text(msg);
+    },
+  },
+};
+
+// ---- MCP over stdio (newline-delimited JSON-RPC 2.0) ------------------------------------------------------------
+const send = (m) => process.stdout.write(JSON.stringify(m) + "\n");
+
+async function handle(msg) {
+  const { id, method, params } = msg;
+  const isRequest = id !== undefined && id !== null;
+  try {
+    if (method === "initialize") {
+      return send({
+        jsonrpc: "2.0", id,
+        result: {
+          protocolVersion: params?.protocolVersion || "2025-06-18",
+          capabilities: { tools: {} },
+          serverInfo: { name: "courier-notes", version: "1.0.0" },
+        },
+      });
+    }
+    if (method === "ping") return send({ jsonrpc: "2.0", id, result: {} });
+    if (method === "tools/list") {
+      return send({
+        jsonrpc: "2.0", id,
+        result: { tools: Object.entries(tools).map(([name, t]) => ({ name, description: t.description, inputSchema: t.inputSchema })) },
+      });
+    }
+    if (method === "tools/call") {
+      const tool = tools[params?.name];
+      if (!tool) return send({ jsonrpc: "2.0", id, error: { code: -32602, message: `unknown tool: ${params?.name}` } });
+      try {
+        return send({ jsonrpc: "2.0", id, result: await tool.run(params.arguments || {}) });
+      } catch (e) {
+        return send({ jsonrpc: "2.0", id, result: { isError: true, content: [{ type: "text", text: String(e.message || e) }] } });
+      }
+    }
+    if (isRequest) send({ jsonrpc: "2.0", id, error: { code: -32601, message: `method not found: ${method}` } });
+  } catch (e) {
+    if (isRequest) send({ jsonrpc: "2.0", id, error: { code: -32603, message: String(e.message || e) } });
+  }
+}
+
+let buf = "";
+const inflight = new Set();
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buf += chunk;
+  let i;
+  while ((i = buf.indexOf("\n")) >= 0) {
+    const line = buf.slice(0, i).trim();
+    buf = buf.slice(i + 1);
+    if (!line) continue;
+    try { const p = handle(JSON.parse(line)); inflight.add(p); p.finally(() => inflight.delete(p)); } catch { send({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } }); }
+  }
+});
+process.stdin.on("end", () => Promise.allSettled([...inflight]).then(() => process.exit(0)));

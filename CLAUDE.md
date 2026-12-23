@@ -105,3 +105,13 @@
   Deploy: scp `server.py`, `compose.yaml`, `nginx/notes.conf`, `viewer/{index.html,app.js,app.css}`, `viewer/share/*`; `mkdir -p ~/obsidian-sync/shares`;
   `docker compose up -d notes-api`; `sudo bash ~/obsidian-sync/nginx/install.sh` (only when nginx/notes.conf changed).
 - No rate limit on `/s/` (would need an http-level `limit_req_zone`); the 256-bit token is the protection.
+
+## MCP for a kanban folder (`mcp/courier-mcp.mjs`)
+
+- Local stdio MCP server (Node, no dependencies) for an agent working `Projects/courier` (`COURIER_DIR`; board = subfolders `todo/ doing/ blocked/ done/`,
+  see `courier_tasks.base`). Tools: `add_todo(title, body)` -> `todo/`; `list_doing`, `read_doing(name)`; `move_doing(name, to: done|blocked, comment?)`.
+  Nothing else is exposed (no read of todo/done, no delete, no edit of existing notes except the appended comment).
+- It logs in to the public notes-api with `NOTES_WEB_USER` / `NOTES_WEB_PASSWORD` (+ `NOTES_URL`, default `https://labhealth.pro`), so it gets the same
+  guards as the web UI: trash copies, sync queue to the devices, 409 on collisions. It does NOT touch files on the host.
+- Register: `claude mcp add courier -s user -e NOTES_WEB_USER=... -e NOTES_WEB_PASSWORD=... -- node /home/bikmetle/projects/obsidian-vps/mcp/courier-mcp.mjs`
+  (the password then lives in `~/.claude.json`, not in the repo). Tests: `node --test tests/courier-mcp.test.mjs` (spawns server.py on a temp vault).
