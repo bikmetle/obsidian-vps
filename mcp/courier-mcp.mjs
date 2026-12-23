@@ -213,7 +213,7 @@ const tools = {
       if (typeof comment === "string" && comment.trim()) {
         try {
           const { text: cur, version } = await getText(dest);
-          const stamp = new Date().toISOString().slice(0, 10);
+          const stamp = new Date().toLocaleDateString("sv-SE"); // local date as YYYY-MM-DD
           const next = cur.replace(/\s*$/, "") + `\n\n## ${to === "done" ? "Done" : "Blocked"} (${stamp})\n\n${comment.trim()}\n`;
           const put = await api("PUT", "/notes/api/file?" + q(dest), {
             body: Buffer.from(next, "utf8"),
