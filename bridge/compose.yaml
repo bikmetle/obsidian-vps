@@ -1,0 +1,16 @@
+# livesync-bridge: keeps the CouchDB database used by Self-hosted LiveSync and
+# /home/bikmetle/Notes in sync. Runs on the VPS from /home/bikmetle/obsidian-sync/.
+# `livesync-bridge/` is a git clone of https://github.com/vrtmrz/livesync-bridge (pinned commit).
+name: livesync-bridge
+
+services:
+  bridge:
+    build: ./livesync-bridge
+    image: localhost/livesync-bridge:local
+    restart: unless-stopped
+    network_mode: host          # reaches CouchDB on 127.0.0.1:5984 (not published to the internet)
+    user: "1003:1003"           # bikmetle, so files in Notes are owned by the normal user
+    volumes:
+      - /home/bikmetle/Notes:/app/data/vault
+      - ./dat:/app/dat           # config.json (contains DB credentials) + bridge state
+      - ./location_data:/deno-dir/location_data

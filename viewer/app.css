@@ -1,0 +1,41 @@
+:root { --bg:#fff; --fg:#1f2328; --muted:#656d76; --side:#f6f8fa; --line:#d0d7de; --link:#0969da; --code:#eff1f3; }
+@media (prefers-color-scheme: dark) {
+  :root { --bg:#0d1117; --fg:#e6edf3; --muted:#8b949e; --side:#161b22; --line:#30363d; --link:#58a6ff; --code:#1c2128; }
+}
+* { box-sizing: border-box; }
+body { margin:0; display:flex; height:100vh; background:var(--bg); color:var(--fg);
+  font:16px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif; }
+#side { width:320px; min-width:240px; background:var(--side); border-right:1px solid var(--line);
+  display:flex; flex-direction:column; overflow:hidden; }
+#brand { padding:14px 16px; font-weight:600; border-bottom:1px solid var(--line); }
+#filter { margin:10px; padding:6px 8px; border:1px solid var(--line); border-radius:6px;
+  background:var(--bg); color:var(--fg); font:inherit; font-size:14px; }
+#tree { overflow:auto; padding:0 6px 16px; font-size:14px; }
+#tree ul { list-style:none; margin:0; padding-left:14px; }
+#tree > ul { padding-left:0; }
+#tree li > div { padding:3px 8px; border-radius:5px; cursor:pointer; white-space:nowrap;
+  overflow:hidden; text-overflow:ellipsis; }
+#tree li > div:hover { background:var(--line); }
+#tree li > div.active { background:var(--link); color:#fff; }
+#tree .dir::before { content:"▸ "; color:var(--muted); }
+#tree .dir.open::before { content:"▾ "; }
+#tree .file::before { content:"· "; color:var(--muted); }
+#main { flex:1; overflow:auto; padding:24px 32px; }
+#doc { max-width:860px; margin:0 auto; overflow-wrap:anywhere; }
+#doc img { max-width:100%; }
+#doc a { color:var(--link); }
+#doc a.missing { color:var(--muted); text-decoration:underline dotted; }
+#doc pre, #doc code { background:var(--code); border-radius:6px; }
+#doc code { padding:.15em .35em; font-size:.9em; }
+#doc pre { padding:12px 14px; overflow:auto; }
+#doc pre code { padding:0; background:none; }
+#doc blockquote { margin:0; padding:0 1em; color:var(--muted); border-left:4px solid var(--line); }
+#doc table { border-collapse:collapse; }
+#doc th, #doc td { border:1px solid var(--line); padding:6px 12px; }
+.muted { color:var(--muted); }
+.empty { padding:8px; }
+@media (max-width:760px) {
+  body { flex-direction:column; }
+  #side { width:100%; max-height:40vh; border-right:0; border-bottom:1px solid var(--line); }
+  #main { padding:16px; }
+}
