@@ -48,3 +48,15 @@
   viewer: `bash viewer-build/build.sh` then `scp -r viewer/. hostkey:/home/bikmetle/obsidian-sync/viewer/`.
 - Known: note `TaskNotes/Tasks/look for a job.md` (rev 36 in CouchDB) references a missing chunk `h:m4e31mevog4u`, so the bridge logs
   "Corrupted document" for it and the file on disk stays at its older version until the device re-uploads / "Verify and repair" is run in the plugin.
+
+## Bases (*.base) view
+
+- `viewer/bases.js` renders Obsidian Bases files read-only: `kanban` views (community Bases-Kanban plugin: `groupBy`, `groupOrder`, `order`,
+  `columnWidth`, `hideEmptyColumns`, collapsed columns) and a table fallback for `table`/`list`/`cards`. Click a column header to collapse it;
+  card titles open the note. The raw YAML is still editable with the Edit button.
+- Data comes from one request, `GET /notes/api/index` (notes-api: every visible file with size, mtime and each note's front matter);
+  if that fails it falls back to folder listings + Range requests (~30 s for 300 notes, vs ~4 s). The `↻ Refresh` button re-reads.
+- Engine: expression subset (file.inFolder/hasTag/ext/name/folder/mtime, note properties, formula.x, == != < > && || !, contains/startsWith/
+  isEmpty/lower, now()/today()/date(), "7d" date maths, if()). Only front matter is read: inline `#tags`, links and backlinks are not available.
+  A filter/formula that cannot be evaluated shows a warning banner and excludes the note.
+- Tests: `node --test tests/bases.test.mjs`.

@@ -443,6 +443,73 @@
     } catch (e) { alert('Could not delete: ' + errText(e)); }
   }
 
+  // ---------------------------------------------------------------- Bases (*.base) -> kanban / table
+  const propsCache = new Map();            // path -> { m: mtime string, props }   (survives until Refresh)
+
+  const recFrom = (path, size, mtimeMs) => {
+    const slash = path.lastIndexOf('/'), file = path.slice(slash + 1), dot = file.lastIndexOf('.');
+    return { path, name: dot > 0 ? file.slice(0, dot) : file, ext: dot > 0 ? file.slice(dot + 1).toLowerCase() : '',
+      folder: slash < 0 ? '' : path.slice(0, slash), size: size || 0, mtime: new Date(mtimeMs), props: null, mtimeRaw: String(mtimeMs) };
+  };
+
+  // Fast path: one request returns every file with its front matter (notes-api /index).
+  async function listViaIndex() {
+    const { files } = await (await api('GET', 'api/index')).json();
+    return files.map((f) => {
+      const rec = recFrom(f.p, f.s, f.m);
+      if (f.fm === null) return rec;                                  // very long front matter: loaded on demand
+      if (rec.ext !== 'md') rec.props = {};
+      else rec.props = f.fm === '' ? {} : (window.Bases.parseFrontMatter('---\n' + f.fm + '\n---\n').props || {});
+      return rec;
+    });
+  }
+
+  // Fallback: walk the folder listings (one request per folder); front matter is fetched per note afterwards.
+  async function listViaWalk() {
+    const out = [], queue = [''];
+    while (queue.length) {
+      const dir = queue.shift();
+      for (const it of await list(dir)) {
+        if (it.type === 'directory') { queue.push(dir + it.name + '/'); continue; }
+        const rec = recFrom(dir + it.name, it.size, new Date(it.mtime).getTime());
+        const c = propsCache.get(rec.path);
+        if (c && c.m === rec.mtimeRaw) rec.props = c.props;
+        out.push(rec);
+      }
+    }
+    return out;
+  }
+
+  async function listAllFiles() {
+    try { return await listViaIndex(); } catch { return listViaWalk(); }
+  }
+
+  async function loadFrontMatter(rec) {    // only the first KB of a note is needed for its properties
+    if (rec.ext !== 'md') { rec.props = {}; return; }
+    const url = FILES + enc(rec.path);
+    let r = await fetch(url, { credentials: 'same-origin', headers: { Range: 'bytes=0-8191' } });
+    if (!r.ok) { rec.props = {}; return; }
+    let fm = window.Bases.parseFrontMatter(await r.text());
+    if (!fm.complete && r.status === 206) {                          // long front matter: fetch the whole file
+      r = await fetch(url, { credentials: 'same-origin' });
+      fm = window.Bases.parseFrontMatter(await r.text());
+    }
+    rec.props = fm.props || {};
+    propsCache.set(rec.path, { m: rec.mtimeRaw, props: rec.props });
+  }
+
+  async function renderBase(path, text) {
+    const host = document.createElement('div');
+    doc.replaceChildren(host);
+    doc.classList.add('wide');
+    await window.Bases.render(host, text, {
+      listFiles: listAllFiles,
+      loadProps: loadFrontMatter,
+      href: (p) => '#/' + enc(p),
+      refresh: () => { propsCache.clear(); dirCache.clear(); open(path, true); },
+    });
+  }
+
   // ---------------------------------------------------------------- opening files
   function teardown() {
     if (state.handle) { try { state.handle.unmount(); } catch { /* already gone */ } state.handle = null; }
@@ -470,6 +537,12 @@
         doc.replaceChildren(p); renderBar(); return;
       }
       const r = await fetch(FILES + enc(path), { credentials: 'same-origin' });
+      if (r.ok && /\.base$/i.test(path)) {
+        document.title = path.split('/').pop() + ' · Notes';
+        await renderBase(path, await r.text());
+        renderBar();
+        return;
+      }
       if (r.status === 404 && !force) {                                // [[wikilink]]: find the note by name anywhere in the vault
         const found = await findByName(path).catch(() => null);
         if (found && found !== path) { history.replaceState(null, '', '#/' + enc(found)); await reveal(found); return open(found, true); }

@@ -144,6 +144,34 @@ class T(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(ROOT, "g.md")))
         self.assertEqual(self.req("GET", "/notes/api/nope")[0], 404)
 
+    # -- index (Bases) -----------------------------------------------------------------------------
+    def test_index(self):
+        def w(rel, data):
+            full = os.path.join(ROOT, rel); os.makedirs(os.path.dirname(full), exist_ok=True)
+            open(full, "wb").write(data)
+        w("DevMark/todo/a.md", b"---\ncrm_project: callstata\ndateCreated: 2026-12-18T16:01:28+07:00\n---\n\nbody")
+        w("DevMark/todo/crlf.md", b"---\r\ntitle: x\r\n---\r\nbody")
+        w("DevMark/todo/none.md", b"# no front matter\n")
+        w("DevMark/todo/unclosed.md", b"---\na: 1\nbody forever")
+        w("DevMark/devmark_task.py", b"print(1)")
+        w("Top.md", "---\nt: \u043f\u0440\u0438\u0432\u0435\u0442\n---\n".encode())
+        w(".obsidian/app.json", b"{}"); w("DevMark/.hidden.md", b"x"); w("DevMark/todo/a.md" + server.TMP_SUFFIX, b"tmp")
+        os.symlink(os.path.join(ROOT, "Top.md"), os.path.join(ROOT, "link.md"))
+        s, js, *_ = self.req("GET", "/notes/api/index")
+        self.assertEqual(s, 200)
+        by = {f["p"]: f for f in js["files"]}
+        self.assertEqual(sorted(by), ["DevMark/devmark_task.py", "DevMark/todo/a.md", "DevMark/todo/crlf.md", "DevMark/todo/none.md", "DevMark/todo/unclosed.md", "Top.md"])
+        self.assertEqual(by["DevMark/todo/a.md"]["fm"], "crm_project: callstata\ndateCreated: 2026-12-18T16:01:28+07:00")
+        self.assertEqual(by["DevMark/todo/crlf.md"]["fm"].strip(), "title: x")
+        self.assertEqual(by["DevMark/todo/none.md"]["fm"], "")
+        self.assertEqual(by["DevMark/todo/unclosed.md"]["fm"], "")          # not closed within the file: no properties
+        self.assertEqual(by["Top.md"]["fm"].strip(), "t: \u043f\u0440\u0438\u0432\u0435\u0442")
+        self.assertNotIn("fm", by["DevMark/devmark_task.py"])                # only markdown carries front matter
+        # same gate as every other call
+        no_secret = {k: v for k, v in H.items() if k != "X-Notes-Secret"}
+        self.assertEqual(self.req("GET", "/notes/api/index", base=no_secret)[0], 403)
+        self.assertEqual(self.req("POST", "/notes/api/index")[0], 404)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

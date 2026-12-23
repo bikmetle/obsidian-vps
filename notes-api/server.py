@@ -123,6 +123,46 @@ def op_get(rel):
     return data, hashlib.sha256(data).hexdigest()
 
 
+def front_matter(full):
+    """The raw YAML between the leading '---' lines of a note, '' if it has none, None if it is unreasonably long."""
+    with open(full, "rb") as f:
+        head = f.read(65536)
+    m = re.match(rb"---[ \t]*\r?\n", head)
+    if not m:
+        return ""
+    end = re.search(rb"\r?\n---[ \t]*(?:\r?\n|$)", head[m.end() - 1:])
+    if not end:
+        return None if len(head) >= 65536 else ""
+    return head[m.end():m.end() - 1 + end.start()].decode("utf-8", "replace")
+
+
+def op_index():
+    """One request for everything the Bases view needs: every visible file with size, mtime and (md) front matter."""
+    files = []
+    for dirpath, dirnames, filenames in os.walk(ROOT, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and not os.path.islink(os.path.join(dirpath, d)))
+        rel_dir = os.path.relpath(dirpath, ROOT)
+        for name in sorted(filenames):
+            if name.startswith(".") or name.endswith(TMP_SUFFIX):
+                continue
+            full = os.path.join(dirpath, name)
+            if os.path.islink(full):
+                continue
+            try:
+                st = os.stat(full)
+            except OSError:
+                continue
+            rec = {"p": name if rel_dir == "." else rel_dir + "/" + name, "s": st.st_size, "m": int(st.st_mtime * 1000)}
+            if name.lower().endswith(".md"):
+                try:
+                    fm = front_matter(full)
+                except OSError:
+                    fm = None
+                rec["fm"] = fm
+            files.append(rec)
+    return {"files": files}
+
+
 def op_put(rel, data, if_match, if_none_match):
     full, parts = resolve(rel)
     ext = ext_of(parts[-1])
@@ -256,6 +296,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 self.wfile.write(data)
+            elif route == "/notes/api/index" and method == "GET":
+                self.send_json(200, op_index())
             elif route == "/notes/api/file" and method == "PUT":
                 rel = self.query_path()
                 data = self.read_body(MAX_TEXT)
