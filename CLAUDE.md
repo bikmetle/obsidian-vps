@@ -68,16 +68,21 @@
   A filter/formula that cannot be evaluated shows a warning banner and excludes the note.
 - Tests: `node --test tests/bases.test.mjs`.
 
-## Share links (public, read-only, one file per URL)
+## Share links (public, read-only, one file or one folder per URL)
 
 - In the viewer, **Share** (bar above a note/.txt/image) creates `https://labhealth.pro/s/<43-char token>`; anyone with the link sees that one
-  file, rendered read-only (`viewer/share/share.js`, markdown via marked + DOMPurify; wiki links / non-data images are dropped). No login.
-  The dialog also lists all links with **Stop sharing** (revokes immediately). Drawings (`*.excalidraw*`), `.canvas` and `.base` can't be shared.
-- Backend: `notes-api` (`/notes/api/share` POST/DELETE, `/notes/api/shares` GET behind basic auth; public `GET /s/<token>` page and `/s/<token>/raw`).
-  Tokens live in `~/obsidian-sync/shares/shares.json` (mode 600, mounted at `/shares`, git-ignored, outside the vault). One link per file; it
-  serves the *current saved* version, follows renames done in the web UI, and is dropped when the file is deleted in the web UI.
+  file, rendered read-only (`viewer/share/share.js`, markdown via marked + DOMPurify). No login. A 🔗 button on a folder row in the sidebar
+  (shown on hover) shares the **folder**: the page lists its notes / `.txt` / images recursively (dot entries and symlinks skipped), notes link to
+  each other (`[[wikilinks]]`, relative links) and embedded images load, all confined to that folder. Vault root can't be shared.
+  The dialog also lists all links with **Stop sharing** (revokes immediately). Drawings (`*.excalidraw*`), `.canvas` and `.base` are never served.
+  In a *file* share, wiki links and images that are not `data:` are dropped.
+- Backend: `notes-api` (`/notes/api/share` POST/DELETE, `/notes/api/shares` GET behind basic auth; public `GET /s/<token>` page, `/s/<token>/raw`,
+  and for folders `/s/<token>/list` + `/s/<token>/raw?path=<file in folder>`, the path validated like any vault path: no `..`, dotfiles, symlinks).
+  Tokens live in `~/obsidian-sync/shares/shares.json` (mode 600, mounted at `/shares`, git-ignored, outside the vault; folder records have
+  `"type": "folder"`). One link per file/folder; it serves the *current saved* content, follows file renames done in the web UI, and is dropped
+  when the file is deleted in the web UI (folders can't be renamed/deleted there; a vanished folder just 404s until revoked).
   A damaged `shares.json` fails closed (500). Public routes still require nginx's secret header + host.
 - nginx (`nginx/notes.conf`): `location ^~ /s/` (GET only, no basic auth) and `/s-assets/` (share.js/css + the two vendor libs only).
   Deploy: scp `server.py`, `compose.yaml`, `nginx/notes.conf`, `viewer/{index.html,app.js,app.css}`, `viewer/share/*`; `mkdir -p ~/obsidian-sync/shares`;
-  `docker compose up -d notes-api`; `sudo bash ~/obsidian-sync/nginx/install.sh`.
+  `docker compose up -d notes-api`; `sudo bash ~/obsidian-sync/nginx/install.sh` (only when nginx/notes.conf changed).
 - No rate limit on `/s/` (would need an http-level `limit_req_zone`); the 256-bit token is the protection.

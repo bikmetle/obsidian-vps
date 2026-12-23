@@ -252,7 +252,7 @@ class T(unittest.TestCase):
         self.assertEqual(self.share("../etc/passwd")[0], 400)
         self.assertEqual(self.share(".obsidian/app.json")[0], 400)
         self.assertEqual(self.share("")[0], 400)
-        os.makedirs(os.path.join(ROOT, "dir.md")); self.assertEqual(self.share("dir.md")[0], 404)
+        self.assertEqual(self.share("a.md/..")[0], 400)
         # an image is shared as an image with its own mime type
         self.put("pic.png", b"\x89PNG fake", **{"If-None-Match": "*"})
         s, js = self.share("pic.png"); self.assertEqual(s, 200)
@@ -268,6 +268,67 @@ class T(unittest.TestCase):
         s, js = self.share("<script>x.md")
         page = self.req("GET", "/s/" + js["token"], base=pub)[2]
         self.assertNotIn(b"<script>x", page); self.assertIn(b"&lt;script&gt;x", page)
+
+    def test_share_folder(self):
+        pub = {"Host": "example.test", "X-Notes-Secret": "s" * 32}
+        def w(rel, data=b"x"):
+            full = os.path.join(ROOT, rel); os.makedirs(os.path.dirname(full), exist_ok=True); open(full, "wb").write(data)
+        w("Pub/One.md", b"# one"); w("Pub/sub/Two.txt", b"two"); w("Pub/sub/deep/pic.png", b"PNG")
+        w("Pub/board.canvas"); w("Pub/d.excalidraw.md"); w("Pub/x.base"); w("Pub/.secret.md"); w("Pub/.hidden/in.md")
+        w("Pub/one.md" + server.TMP_SUFFIX); w("Pub2/Other.md", b"sibling with the same prefix"); w("Private.md", b"top secret")
+        os.symlink(os.path.join(ROOT, "Private.md"), os.path.join(ROOT, "Pub", "link.md"))
+        os.symlink(os.path.join(ROOT, "Pub2"), os.path.join(ROOT, "Pub", "linkdir"))
+        s, js = self.share("Pub"); self.assertEqual(s, 200); self.assertEqual(js["type"], "folder")
+        tok = js["token"]
+        self.assertEqual(self.share("Pub")[1], {**js, "existing": True})
+        get = lambda url: self.req("GET", url, base=pub)
+        # list: recursive, shareable types only, no dot entries / symlinks / tmp files
+        s, lst, _, r = get("/s/" + tok + "/list")
+        self.assertEqual(s, 200); self.assertEqual(lst["name"], "Pub"); self.assertFalse(lst["truncated"])
+        self.assertEqual([f["path"] for f in lst["files"]], ["One.md", "sub/deep/pic.png", "sub/Two.txt"])
+        self.assertEqual([f["kind"] for f in lst["files"]], ["markdown", "image", "text"])
+        self.assertNotIn(b"Pub/", get("/s/" + tok + "/list")[2])                               # vault path not leaked
+        # page
+        s, _, page, r = get("/s/" + tok); self.assertEqual(s, 200); self.assertIn(b'data-kind="folder"', page)
+        self.assertEqual(get("/s/" + tok + "/raw")[0], 404)                                    # needs ?path=
+        # files inside
+        q = lambda p: "/s/" + tok + "/raw?path=" + __import__("urllib.parse").parse.quote(p)
+        self.assertEqual(get(q("One.md"))[2], b"# one")
+        self.assertEqual(get(q("sub/Two.txt"))[2], b"two")
+        s, _, data, r = get(q("sub/deep/pic.png")); self.assertEqual((s, data, r.getheader("Content-Type")), (200, b"PNG", "image/png"))
+        # everything else is a plain 404/400-as-404: escapes, siblings, dotfiles, symlinks, other types, folders
+        for bad in ("../Private.md", "sub/../../Private.md", "../Pub2/Other.md", "/Private.md", "/etc/passwd", "..", "", ".secret.md",
+                    ".hidden/in.md", "link.md", "linkdir/Other.md", "board.canvas", "d.excalidraw.md", "x.base", "sub", "sub/", "missing.md",
+                    "one.md" + server.TMP_SUFFIX, "sub//Two.txt", "sub/./Two.txt", "sub\\Two.txt", "%2e%2e/Private.md", "Pub/One.md"):
+            self.assertEqual(get(q(bad))[0], 404, bad)
+        self.assertEqual(get("/s/" + tok + "/raw?path=One.md&path=../Private.md")[2], b"# one")      # first value only, still inside
+        # a file share has no /list; its ?path= is ignored
+        w("Solo.md", b"solo"); ft = self.share("Solo.md")[1]["token"]
+        self.assertEqual(get("/s/" + ft + "/list")[0], 404)
+        self.assertEqual(get("/s/" + ft + "/raw?path=../Private.md")[2], b"solo")
+        # admin list shows the type; the folder going away kills the link; revoke works
+        s, js2, *_ = self.req("GET", "/notes/api/shares")
+        self.assertEqual({e["path"]: (e["type"], e["exists"]) for e in js2["shares"]}, {"Pub": ("folder", True), "Solo.md": ("file", True)})
+        self.assertEqual(self.req("DELETE", "/notes/api/share?token=" + tok)[0], 200)
+        for u in ("/list", "", "/raw?path=One.md"):
+            self.assertEqual(get("/s/" + tok + u)[0], 404)
+        tok2 = self.share("Pub")[1]["token"]; self.assertNotEqual(tok, tok2)
+        shutil.rmtree(os.path.join(ROOT, "Pub"))
+        self.assertEqual(get("/s/" + tok2 + "/list")[0], 404)
+        gone = [e for e in self.req("GET", "/notes/api/shares")[1]["shares"] if e["path"] == "Pub"]
+        self.assertEqual([e["exists"] for e in gone], [False])
+
+    def test_share_folder_limits(self):
+        pub = {"Host": "example.test", "X-Notes-Secret": "s" * 32}
+        os.makedirs(os.path.join(ROOT, "Big"))
+        for i in range(5): open(os.path.join(ROOT, "Big", "n%d.md" % i), "w").write("x")
+        tok = self.share("Big")[1]["token"]
+        old = server.SHARE_LIST_MAX; server.SHARE_LIST_MAX = 3
+        try:
+            lst = self.req("GET", "/s/" + tok + "/list", base=pub)[1]
+        finally:
+            server.SHARE_LIST_MAX = old
+        self.assertEqual((len(lst["files"]), lst["truncated"]), (3, True))
 
     def test_share_removed_with_file_and_damaged_store(self):
         pub = {"Host": "example.test", "X-Notes-Secret": "s" * 32}

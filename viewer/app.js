@@ -116,6 +116,10 @@
     if (item.type === 'directory') {
       row.className = 'dir';
       row.addEventListener('click', () => toggle(li, row, path + '/'));
+      const sh = document.createElement('button');
+      sh.type = 'button'; sh.className = 'row-share'; sh.textContent = '🔗'; sh.title = 'Share this folder read-only';
+      sh.addEventListener('click', (e) => { e.stopPropagation(); openShare({ path, dir: true }); });
+      row.append(sh);
     } else {
       row.className = 'file';
       row.addEventListener('click', () => { location.hash = '#/' + enc(path); });
@@ -460,6 +464,7 @@
 
   // ---------------------------------------------------------------- share links (public, read-only, one file per random URL)
   const dlg = $('#share-dlg');
+  let shareTarget = null;               // { path, dir } the dialog is about: the open file, or a folder from the tree
   const shareUrl = (token) => location.origin + '/s/' + token;
   const mk = (tag, props, ...kids) => { const e = Object.assign(document.createElement(tag), props || {}); e.append(...kids); return e; };
 
@@ -483,7 +488,7 @@
       catch (e) { alert('Could not stop sharing: ' + errText(e)); }
     });
     const row = mk('div', { className: 'share-row' });
-    if (withPath) row.append(mk('div', { className: 'share-path' + (share.exists ? '' : ' muted'), textContent: share.path + (share.exists ? '' : ' (file is gone)') }));
+    if (withPath) row.append(mk('div', { className: 'share-path' + (share.exists ? '' : ' muted'), textContent: (share.type === 'folder' ? 'Folder: ' : '') + share.path + (share.exists ? '' : share.type === 'folder' ? ' (folder is gone)' : ' (file is gone)') }));
     row.append(mk('div', { className: 'share-ctl' }, input, copy, stop));
     return row;
   }
@@ -493,25 +498,30 @@
     let shares;
     try { shares = (await shareApi('GET', 'api/shares')).shares; }
     catch (e) { cur.replaceChildren(mk('p', { className: 'muted', textContent: 'Could not load: ' + errText(e) })); all.replaceChildren(); return; }
-    const mine = shares.find((s) => s.path === state.path);
-    if (state.path && SHAREABLE.test(state.path) && !EXCALI.test(state.path)) {
-      if (mine) cur.replaceChildren(mk('p', { textContent: 'Anyone with this link can read the saved version of "' + state.path.split('/').pop() + '" (not edit, not browse other files):' }), linkRow(mine, false));
+    const t = shareTarget, mine = t && shares.find((s) => s.path === t.path);
+    const name = t && t.path.split('/').pop();
+    if (t) {
+      if (mine) cur.replaceChildren(mk('p', { textContent: t.dir
+          ? 'Anyone with this link can read every note, text file and image in "' + name + '", including its subfolders (not edit, not see anything outside it):'
+          : 'Anyone with this link can read the saved version of "' + name + '" (not edit, not browse other files):' }), linkRow(mine, false));
       else {
-        const make = mk('button', { type: 'button', className: 'primary', textContent: 'Create read-only link' });
+        const make = mk('button', { type: 'button', className: 'primary', textContent: t.dir ? 'Create read-only folder link' : 'Create read-only link' });
         make.addEventListener('click', async () => {
           make.disabled = true;
-          try { await shareApi('POST', 'api/share', { path: state.path }); await renderShare(); }
+          try { await shareApi('POST', 'api/share', { path: t.path }); await renderShare(); }
           catch (e) { make.disabled = false; alert('Could not create link: ' + errText(e)); }
         });
-        cur.replaceChildren(mk('p', { textContent: '"' + state.path.split('/').pop() + '" is not shared yet.' }), make);
+        cur.replaceChildren(mk('p', { textContent: (t.dir ? 'Folder "' : '"') + name + '" is not shared yet.' + (t.dir ? ' The link will show all notes, .txt files and images inside it, including subfolders, as they are saved.' : '') }), make);
       }
     } else cur.replaceChildren();
     all.className = shares.length ? '' : 'muted';
     all.replaceChildren(...(shares.length ? shares.map((s) => linkRow(s, true)) : [document.createTextNode('Nothing is shared.')]));
   }
 
-  async function openShare() {
-    if (!state.path || !SHAREABLE.test(state.path)) return;
+  async function openShare(target) {            // target: { path, dir }; default = the open file
+    shareTarget = target && target.path ? target
+      : state.path && SHAREABLE.test(state.path) && !EXCALI.test(state.path) ? { path: state.path, dir: false } : null;
+    if (!shareTarget) return;
     $('#share-cur').replaceChildren(); $('#share-all').textContent = 'Loading…';
     dlg.showModal();
     await renderShare();
@@ -666,7 +676,7 @@
   bar.edit.addEventListener('click', startEdit);
   bar.save.addEventListener('click', saveCurrent);
   bar.close.addEventListener('click', closeEditor);
-  bar.share.addEventListener('click', openShare);
+  bar.share.addEventListener('click', () => openShare());
   bar.rename.addEventListener('click', renameCurrent);
   bar.del.addEventListener('click', deleteCurrent);
   $('#new-note').addEventListener('click', () => createFile('note'));
@@ -676,7 +686,7 @@
   filter.addEventListener('input', () => {
     const q = filter.value.toLowerCase();
     tree.querySelectorAll('li').forEach((li) => {
-      li.hidden = q && !li.firstElementChild.textContent.toLowerCase().includes(q) && !li.querySelector('ul');
+      li.hidden = q && !li.firstElementChild.dataset.path.toLowerCase().split('/').pop().includes(q) && !li.querySelector('ul');
     });
   });
 

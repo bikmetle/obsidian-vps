@@ -10,9 +10,10 @@ from the web. Design rules:
   * Nothing is destroyed: overwritten/deleted files are first copied to the trash dir (outside the vault).
   * Paths are confined to the vault root: no '..', no dotfiles, no symlinks.
 
-Share links: /notes/api/share(s) (behind basic auth) create / list / revoke a random token for ONE file. The public,
-read-only side is /s/<token> (small HTML page) and /s/<token>/raw (the file). nginx exposes only /s/ without basic auth;
-the token is the only credential, so it is 256 random bits, revocable, and maps to exactly one path (never a folder).
+Share links: /notes/api/share(s) (behind basic auth) create / list / revoke a random token for ONE file or ONE folder
+(never the vault root). The public, read-only side is /s/<token> (small HTML page) and /s/<token>/raw (the file); a folder
+share adds /s/<token>/list (its files, recursive) and /s/<token>/raw?path=<file inside the folder>. nginx exposes only /s/
+without basic auth; the token is the only credential, so it is 256 random bits, revocable, and maps to exactly one path.
 """
 import hashlib, hmac, html, http.server, json, os, re, secrets, shutil, stat, sys, threading, time, urllib.parse
 
@@ -159,22 +160,25 @@ def shares_save(data):
 
 
 def share_entry(token, rec):
-    return {"token": token, "path": rec["path"], "created": rec["created"]}
+    return {"token": token, "path": rec["path"], "created": rec["created"], "type": rec.get("type", "file")}
 
 
 def op_share_create(rel):
     full, parts = resolve(rel, must_exist=True)
-    if not os.path.isfile(full):
-        raise ApiError(404, "not a file")
-    if share_kind(parts[-1]) is None:
+    is_dir = os.path.isdir(full)
+    if not is_dir and not os.path.isfile(full):
+        raise ApiError(404, "not a file or folder")
+    if not is_dir and share_kind(parts[-1]) is None:
         raise ApiError(415, "this file type can not be shared (notes, .txt and images only)")
     path = "/".join(parts)
     data = shares_load()
     for token, rec in data.items():
-        if rec.get("path") == path:                      # one link per file; revoke it to get a new one
+        if rec.get("path") == path:                      # one link per file/folder; revoke it to get a new one
             return {**share_entry(token, rec), "existing": True}
     token = secrets.token_urlsafe(32)                    # 43 chars, 256 bits
     data[token] = {"path": path, "created": int(time.time())}
+    if is_dir:
+        data[token]["type"] = "folder"
     shares_save(data)
     return {**share_entry(token, data[token]), "existing": False}
 
@@ -186,7 +190,7 @@ def op_share_list():
         e = share_entry(token, rec)
         try:
             full, _ = resolve(rec["path"], must_exist=True)
-            e["exists"] = os.path.isfile(full)
+            e["exists"] = os.path.isdir(full) if e["type"] == "folder" else os.path.isfile(full)
         except ApiError:
             e["exists"] = False
         out.append(e)
@@ -223,26 +227,76 @@ def shares_repath(src, dst):
         sys.stderr.write("share bookkeeping failed (%s -> %s): %r\n" % (src, dst, e))
 
 
-def share_lookup(token):
-    """(full path, parts, kind) of the shared file, or ApiError 404 (same answer for unknown, revoked and vanished)."""
+def share_record(token):
     rec = shares_load().get(token) if TOKEN_RE.fullmatch(token) else None
     if not rec:
         raise ApiError(404, "not found")
+    return rec
+
+
+def share_lookup(token, sub=None):
+    """(full path, parts, kind) of what the token opens, or ApiError 404 (same answer for unknown, revoked and vanished).
+    File share: the file (sub is ignored). Folder share: kind 'folder' for the folder itself (sub None), else the file
+    <folder>/<sub>; sub is validated like any vault path, so it can not leave the folder (no '..', dotfiles, symlinks)."""
+    rec = share_record(token)
     try:
-        full, parts = resolve(rec["path"], must_exist=True)
+        if rec.get("type") != "folder":
+            full, parts = resolve(rec["path"], must_exist=True)
+            kind = share_kind(parts[-1])
+            if kind is None or not os.path.isfile(full):
+                raise ApiError(404, "not found")
+            return full, parts, kind
+        base, base_parts = resolve(rec["path"], must_exist=True)
+        if not os.path.isdir(base):
+            raise ApiError(404, "not found")
+        if sub is None:
+            return base, base_parts, "folder"
+        full, parts = resolve(rec["path"] + "/" + sub, must_exist=True)
+        kind = share_kind(parts[-1])
+        if kind is None or not os.path.isfile(full) or parts[:len(base_parts)] != base_parts:
+            raise ApiError(404, "not found")
+        return full, parts, kind
     except ApiError:
         raise ApiError(404, "not found")
-    kind = share_kind(parts[-1])
-    if kind is None or not os.path.isfile(full):
-        raise ApiError(404, "not found")
-    return full, parts, kind
+
+
+SHARE_LIST_MAX = 5000
+
+
+def share_list(token):
+    """Shareable files below a shared folder (recursive): [{"path": relative, "kind": ...}], dot entries and symlinks skipped."""
+    base, base_parts, _ = share_lookup(token)
+    out, truncated = [], False
+
+    def walk(dir_full, rel, depth):
+        nonlocal truncated
+        if depth > 20 or truncated:
+            return
+        try:
+            entries = sorted(os.scandir(dir_full), key=lambda e: e.name.lower())
+        except OSError:
+            return
+        for e in entries:
+            if e.name.startswith(".") or e.name.endswith(TMP_SUFFIX) or e.is_symlink():
+                continue
+            r = rel + e.name
+            if e.is_dir(follow_symlinks=False):
+                walk(e.path, r + "/", depth + 1)
+            elif e.is_file(follow_symlinks=False) and share_kind(e.name):
+                if len(out) >= SHARE_LIST_MAX:
+                    truncated = True
+                    return
+                out.append({"path": r, "kind": share_kind(e.name)})
+
+    walk(base, "", 0)
+    return {"name": base_parts[-1], "files": out, "truncated": truncated}
 
 
 SHARE_PAGE = """<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow"><meta name="referrer" content="no-referrer">
 <title>__TITLE__</title><link rel="stylesheet" href="/s-assets/share.css"></head>
-<body data-kind="__KIND__"><main><h1 id="t">__TITLE__</h1><article id="doc"><p class="muted">Loading…</p></article>
+<body data-kind="__KIND__"><main><h1 id="t">__TITLE__</h1><div id="layout"><nav id="files" hidden></nav><div id="content"><p id="crumb" class="muted" hidden></p><article id="doc"><p class="muted">Loading…</p></article></div></div>
 <p class="foot muted">Shared read-only.</p></main>
 <script src="/s-assets/marked.js"></script><script src="/s-assets/purify.js"></script><script src="/s-assets/share.js"></script>
 </body></html>
@@ -432,17 +486,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if (self.headers.get("Host") or "").split(":")[0].lower() not in ALLOWED_HOSTS:
             raise ApiError(403, "bad host")
 
-    def send_share(self, token, raw):
-        full, parts, kind = share_lookup(token)
-        if raw:
+    def send_share(self, token, what, sub=None):
+        """what: 'page' | 'raw' | 'list'. sub: file inside a shared folder (raw only)."""
+        full, parts, kind = share_lookup(token, sub if what == "raw" else None)
+        csp = "sandbox; default-src 'none'; img-src 'self' data:"
+        if what == "list":
+            if kind != "folder":
+                raise ApiError(404, "not found")
+            data, ctype = json.dumps(share_list(token)).encode(), "application/json"
+        elif what == "raw":
+            if kind == "folder":
+                raise ApiError(404, "not found")
             if os.path.getsize(full) > 50 * 1024 * 1024:
                 raise ApiError(413, "file too large")
             with open(full, "rb") as f:
                 data = f.read()
             ctype = IMAGE_MIME[ext_of(parts[-1])] if kind == "image" else "text/plain; charset=utf-8"
-            csp = "sandbox; default-src 'none'; img-src 'self' data:"
         else:
-            title = html.escape(re.sub(r"\.(md|txt)$", "", parts[-1], flags=re.I) if kind != "image" else parts[-1])
+            name = parts[-1]
+            title = html.escape(name if kind in ("image", "folder") else re.sub(r"\.(md|txt)$", "", name, flags=re.I))
             data = SHARE_PAGE.replace("__TITLE__", title).replace("__KIND__", kind).encode()
             ctype, csp = "text/html; charset=utf-8", PAGE_CSP
         self.send_response(200)
@@ -478,10 +540,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def dispatch(self, method):
         route = urllib.parse.urlparse(self.path).path
         try:
-            pub = re.fullmatch(r"/s/([A-Za-z0-9_-]{43})(/raw)?", route)
+            pub = re.fullmatch(r"/s/([A-Za-z0-9_-]{43})(/raw|/list)?", route)
             if pub and method == "GET":
                 self.check_public_gate()
-                self.send_share(pub.group(1), bool(pub.group(2)))
+                q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                sub = (q.get("path") or [None])[0]
+                self.send_share(pub.group(1), (pub.group(2) or "page").lstrip("/"), sub)
                 return
             self.check_gate(mutating=method != "GET")
             if route == "/notes/api/file" and method == "GET":

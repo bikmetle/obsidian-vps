@@ -118,3 +118,7 @@ body.side-hidden #side { display:none; }
 .share-ctl { display:flex; gap:6px; margin-top:4px; }
 .share-ctl input { flex:1; min-width:0; padding:4px 8px; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--fg); font:13px ui-monospace,Menlo,Consolas,monospace; }
 .dlg-foot { text-align:right; margin-top:16px; }
+#tree li > div { position:relative; }
+.row-share { display:none; position:absolute; right:2px; top:50%; transform:translateY(-50%); padding:0 5px; font-size:12px; line-height:1.5; }
+#tree li > div:hover .row-share { display:inline-block; }
+@media (hover:none) { .row-share { display:inline-block; opacity:.6; } }
