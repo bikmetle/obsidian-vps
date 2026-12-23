@@ -1,0 +1,91 @@
+--- a/livesync-bridge/types.ts
++++ b/livesync-bridge/types.ts
+@@ -12,6 +12,10 @@
+ 
+ export interface PeerStorageConf extends PeerPathIdentityConf {
+     scanOfflineChanges?: boolean;
++    /** false = never watch the folder; only paths listed in `queueDir` are pushed to the other peers. Default true. */
++    watch?: boolean;
++    /** Spool directory of {"op":"put"|"delete","path":"<vault-relative>"} *.json jobs (used when watch is false). */
++    queueDir?: string;
+     type: "storage";
+     group?: string;
+     name: string;
+--- a/livesync-bridge/PeerStorage.ts
++++ b/livesync-bridge/PeerStorage.ts
+@@ -602,7 +602,58 @@
+         }
+ 
+     }
++    // ---- queue mode (config.watch === false) ------------------------------------------------------
++    // The folder is NOT watched. Local changes reach the other peers only when a job file is dropped
++    // into config.queueDir (notes-api does this when a note is saved/renamed/deleted in the web UI).
++    // Changes coming from the other peers are still written to the folder as usual.
++    private queueToken?: object;
++    private queueReady = false;
++
++    private async runQueue(): Promise<void> {
++        const dir = this.config.queueDir;
++        if (!dir) throw new Error(`[${this.config.name}] watch is false but queueDir is not set`);
++        const lP = this.toStoragePath(this.toLocalPath("."));
++        const token = {};
++        this.queueToken = token;
++        await Deno.mkdir(dir, { recursive: true });
++        this.normalLog(`Folder watching is disabled; pushing only what is queued in ${dir}`);
++        this.queueReady = true;
++        while (this.queueToken === token) {
++            try {
++                const names: string[] = [];
++                for await (const entry of Deno.readDir(dir)) {
++                    if (entry.isFile && entry.name.endsWith(".json")) names.push(entry.name);
++                }
++                names.sort();                                          // names start with a timestamp: keep the order
++                for (const name of names) {
++                    if (this.queueToken !== token) break;
++                    const file = `${dir}/${name}`;
++                    try {
++                        const job = JSON.parse(await Deno.readTextFile(file));
++                        if (typeof job.path !== "string" || !job.path || job.path.includes("\0")) throw new Error("bad path");
++                        const abs = resolve(lP, job.path);
++                        if (job.op === "put") await this.dispatch(abs);
++                        else if (job.op === "delete") await this.dispatchDeleted(abs);
++                        else throw new Error(`unknown op ${job.op}`);
++                    } catch (ex) {
++                        this.normalLog(`Queue job ${name} skipped`, LOG_LEVEL_NOTICE);
++                        Logger(ex, LOG_LEVEL_VERBOSE);
++                    }
++                    await Deno.remove(file).catch(() => {});
++                }
++            } catch (ex) {
++                Logger(ex, LOG_LEVEL_VERBOSE);
++            }
++            await delay(500);
++        }
++        this.queueReady = false;
++    }
++
+     async start() {
++        if (this.config.watch === false) {
++            await this.runQueue();
++            return;
++        }
+         // For addressing Deno's and chokidar's compatibility issues (especially on Windows), we use Deno's fs watcher as the primary watcher.
+         if (!this.config.useChokidar) {
+             await this.startDenoFsWatch();
+@@ -694,6 +745,7 @@
+         }
+     }
+     async stop() {
++        this.queueToken = undefined;
+         const watcher = this.watcher;
+         this.watcher = undefined;
+         const watcherDeno = this.watcherDeno;
+@@ -714,7 +766,7 @@
+         const chokidarReady = this.watcher && (
+             getPeerPathNormalizationVersion(this.config) === 0 || this.readyChokidarWatcher === this.watcher
+         );
+-        const ok = !!(chokidarReady || (this.watcherDeno && this.readyDenoWatcher === this.watcherDeno));
++        const ok = !!(chokidarReady || (this.watcherDeno && this.readyDenoWatcher === this.watcherDeno) || this.queueReady);
+         // No remote backend (backendUp always true). A storage peer still doing its
+         // initial offline scan is "starting", not yet healthy, so the base restart
+         // logic won't flag it — only a watcher that dies after being healthy counts.

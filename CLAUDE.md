@@ -16,8 +16,10 @@
 - The nginx site file holds the main app too; `nginx/install.sh` backs it up and runs `nginx -t` before reload.
 - Bridge: `livesync-bridge` (Docker, `/home/bikmetle/obsidian-sync/`, compose in `bridge/compose.yaml`, source cloned at commit
   `fafcac2`, config `dat/config.json` is rendered from `.env` by `bridge/render-config.sh` — contains DB creds, mode 600).
-  Peers: CouchDB db `obsidian` (user `dbreader`, which has read+write) <-> `/home/bikmetle/Notes`. Sync is two-way: edits to files in
-  Notes propagate to Obsidian devices. `scanOfflineChanges` is false so a restart never pushes folder state to the DB.
+  Peers: CouchDB db `obsidian` (user `dbreader`, which has read+write) <-> `/home/bikmetle/Notes`. Sync is two-way, but the folder is NOT watched
+  (`watch: false`, patch `bridge/patches/queue-mode.patch` applied to the clone with `patch -p1` from `~/obsidian-sync`): CouchDB -> files
+  is live, files -> CouchDB happens only for paths notes-api drops as jobs into `~/obsidian-sync/sync-queue/` (bridge reads it every 500 ms)
+  when something is saved / created / renamed / deleted in the web UI. Manual edits of files in Notes (ssh, scripts) never reach the devices. `scanOfflineChanges` is false so a restart never pushes folder state to the DB.
   Logs: `ssh hostkey 'cd ~/obsidian-sync && docker compose logs -f bridge'`.
 - No E2EE / path obfuscation is configured in the LiveSync plugin; if that is ever enabled, set `LIVESYNC_PASSPHRASE` in `.env` and re-render the config.
 - A full DB backup from before the first bridge start is at `/home/bikmetle/backups/` on the host.

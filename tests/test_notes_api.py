@@ -74,6 +74,23 @@ class T(unittest.TestCase):
         s, *_ = self.req("POST", "/notes/api/move", json.dumps({"from": "z.md", "to": "z.png"}).encode())
         self.assertEqual(s, 400)                                 # extension must not change
 
+    def test_sync_queue(self):
+        q = os.path.join(TMP, "queue"); os.makedirs(q)
+        old, server.QUEUE = server.QUEUE, q
+        read = lambda: [json.load(open(os.path.join(q, n))) for n in sorted(os.listdir(q))]
+        try:
+            self.put("n.md", b"1", **{"If-None-Match": "*"})
+            self.put("n.md", b"2", **{"If-Match": sha(b"1")})
+            self.put("n.md", b"3", **{"If-Match": sha(b"stale")})                      # rejected: nothing queued
+            self.req("POST", "/notes/api/move", json.dumps({"from": "n.md", "to": "d/m.md"}).encode())
+            self.req("DELETE", "/notes/api/file?path=d/m.md", headers={"If-Match": sha(b"2")})
+            self.assertEqual(read(), [{"op": "put", "path": "n.md"}, {"op": "put", "path": "n.md"},
+                                      {"op": "delete", "path": "n.md"}, {"op": "put", "path": "d/m.md"},
+                                      {"op": "delete", "path": "d/m.md"}])
+            self.assertFalse([n for n in os.listdir(q) if not n.endswith(".json")])   # no half-written entries
+        finally:
+            server.QUEUE = old; shutil.rmtree(q, ignore_errors=True)
+
     # -- concurrency -----------------------------------------------------------------------------
     def test_conflicts(self):
         self.put("c.md", b"one", **{"If-None-Match": "*"})

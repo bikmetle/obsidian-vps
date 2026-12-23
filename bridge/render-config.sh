@@ -13,6 +13,8 @@ cfg = {"peers": [
   {"type": "storage", "name": "vault-files", "group": "vault",
    "baseDir": "./data/vault/",
    "scanOfflineChanges": False,           # first start must only PULL; never push the (empty) folder state
+   "watch": False,                        # the folder is not watched: only files saved through notes-api are pushed (queueDir)
+   "queueDir": "/app/queue",              # spool written by notes-api (patches/queue-mode.patch)
    "ignore": ["**/.git/**", "**/*.websave.tmp"]},
 ]}
 print(json.dumps(cfg, indent=2))

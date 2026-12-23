@@ -14,6 +14,7 @@ services:
       - /home/bikmetle/Notes:/app/data/vault
       - ./dat:/app/dat           # config.json (contains DB credentials) + bridge state
       - ./location_data:/deno-dir/location_data
+      - ./sync-queue:/app/queue    # jobs from notes-api; the bridge does NOT watch /app/data/vault
 
   # Write API behind nginx (https://labhealth.pro/notes/api/). Localhost only; needs the shared secret from nginx.
   notes-api:
@@ -28,12 +29,14 @@ services:
       NOTES_TRASH: /trash
       NOTES_ALLOWED_HOSTS: labhealth.pro
       PORT: "8091"
+      NOTES_SYNC_QUEUE: /queue
     env_file:
       - .api.env            # NOTES_API_SECRET=... (mode 600, not in git)
     volumes:
       - ./notes-api/server.py:/app/server.py:ro
       - /home/bikmetle/Notes:/notes
       - /home/bikmetle/notes-trash:/trash
+      - ./sync-queue:/queue
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]

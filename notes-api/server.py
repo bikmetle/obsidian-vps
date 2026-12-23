@@ -19,6 +19,7 @@ ALLOWED_HOSTS = {h.strip().lower() for h in os.environ.get("NOTES_ALLOWED_HOSTS"
 KEEP_VERSIONS = int(os.environ.get("NOTES_KEEP_VERSIONS", "30"))
 MAX_TEXT = 20 * 1024 * 1024
 MAX_IMAGE = 15 * 1024 * 1024
+QUEUE = os.environ.get("NOTES_SYNC_QUEUE", "")  # spool dir read by the bridge; empty = bridge watches the folder itself
 TMP_SUFFIX = ".websave.tmp"  # the sync bridge ignores this pattern
 
 TEXT_EXT = {".md", ".txt", ".canvas", ".base", ".excalidraw", ".excalidrawlib"}
@@ -163,6 +164,21 @@ def op_index():
     return {"files": files}
 
 
+def enqueue(op, rel):
+    """Tell the sync bridge that one file was saved (op "put") or removed (op "delete") through the API.
+    The bridge does not watch the folder, so this is the only way a change reaches CouchDB / the devices."""
+    if not QUEUE:
+        return
+    name = "%019d-%s" % (time.time_ns(), os.urandom(4).hex())
+    tmp = os.path.join(QUEUE, name + ".tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"op": op, "path": rel}, f)
+        os.replace(tmp, os.path.join(QUEUE, name + ".json"))
+    except OSError as e:
+        sys.stderr.write("sync queue write failed (%s %s): %r\n" % (op, rel, e))
+
+
 def op_put(rel, data, if_match, if_none_match):
     full, parts = resolve(rel)
     ext = ext_of(parts[-1])
@@ -197,6 +213,7 @@ def op_put(rel, data, if_match, if_none_match):
         os.fsync(f.fileno())
     os.chmod(tmp, 0o644)
     os.replace(tmp, full)
+    enqueue("put", "/".join(parts))
     st = os.stat(full)
     return {"version": hashlib.sha256(data).hexdigest(), "size": st.st_size, "mtime": st.st_mtime}
 
@@ -212,6 +229,7 @@ def op_delete(rel, if_match):
         raise ApiError(409, "file changed since you loaded it", reason="conflict", version=current)
     stash(full, "/".join(parts), "deleted")
     os.remove(full)
+    enqueue("delete", "/".join(parts))
     return {"deleted": "/".join(parts)}
 
 
@@ -226,6 +244,8 @@ def op_move(src_rel, dst_rel):
         raise ApiError(400, "keep the same file extension")
     ensure_parent_dirs(dst)
     os.rename(src, dst)
+    enqueue("delete", "/".join(sp))
+    enqueue("put", "/".join(dp))
     return {"moved": "/".join(dp)}
 
 
