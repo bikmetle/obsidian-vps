@@ -56,6 +56,11 @@
   card titles open the note. The raw YAML is still editable with the Edit button.
 - Data comes from one request, `GET /notes/api/index` (notes-api: every visible file with size, mtime and each note's front matter);
   if that fails it falls back to folder listings + Range requests (~30 s for 300 notes, vs ~4 s). The `↻ Refresh` button re-reads.
+- Drag & drop: on a `kanban` view, cards can be dragged to another column (desktop only; HTML5 DnD has no touch support). `groupBy file.folder`
+  moves the file (`POST /notes/api/move`, refused if the target name exists; "No value" is not a drop target). Grouping by a plain note
+  property rewrites just that one front-matter line (`Bases.setFrontMatterValue`: read, edit, `PUT` with `If-Match`; a stale version is refused;
+  list/multi-line values are refused; front matter is created if missing). Other groupings (`file.*`, `formula.*`) stay read-only.
+  Both go through the same API guards, so old versions land in `notes-trash` and the change syncs to Obsidian devices.
 - Engine: expression subset (file.inFolder/hasTag/ext/name/folder/mtime, note properties, formula.x, == != < > && || !, contains/startsWith/
   isEmpty/lower, now()/today()/date(), "7d" date maths, if()). Only front matter is read: inline `#tags`, links and backlinks are not available.
   A filter/formula that cannot be evaluated shows a warning banner and excludes the note.

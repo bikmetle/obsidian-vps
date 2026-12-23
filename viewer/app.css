@@ -95,3 +95,11 @@ button.danger:hover:not(:disabled) { border-color:#cf222e; color:#cf222e; }
 .bk-table th, .bk-table td { border:1px solid var(--line); padding:4px 10px; text-align:left; }
 .bk-table th { position:sticky; top:0; background:var(--side); }
 .bk-table a { color:var(--link); }
+
+/* kanban drag & drop */
+.bk-card[draggable="true"] { cursor:grab; }
+.bk-card.dragging { opacity:.45; }
+.bk-card.pending { opacity:.6; pointer-events:none; }
+.bk-board.dragging-any .bk-col { transition:outline-color .1s; outline:2px dashed transparent; outline-offset:-2px; }
+.bk-board.dragging-any .bk-col.bk-drop { outline-color:var(--link); background:color-mix(in srgb, var(--link) 8%, var(--side)); }
+.bk-empty[hidden], .bk-more[hidden] { display:none; }

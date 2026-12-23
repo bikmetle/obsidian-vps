@@ -308,7 +308,7 @@
     await loadExcalidraw();
     const { text, version } = await apiGetText(path);
     const lib = await loadLibrary();
-    const dark = matchMedia('(prefers-color-scheme: dark)').matches;
+    const dark = false;   // drawings stay on a white canvas whatever the browser theme
     const host = document.createElement('div');
     host.className = 'excalidraw-live';
     doc.replaceChildren(host);
@@ -507,6 +507,22 @@
       loadProps: loadFrontMatter,
       href: (p) => '#/' + enc(p),
       refresh: () => { propsCache.clear(); dirCache.clear(); open(path, true); },
+      notify: (text, kind) => setStatus(text, kind),
+      // Drag & drop on a kanban board. Folder grouping moves the file; property grouping rewrites that one front-matter line.
+      // A stale version (someone edited the note meanwhile) is refused, never overwritten.
+      async moveCard({ rec, kind, key, toKey, none }) {
+        if (kind === 'folder') {
+          const to = (toKey ? toKey + '/' : '') + rec.path.split('/').pop();
+          await apiMove(rec.path, to);
+          propsCache.delete(rec.path); dirCache.clear(); refreshTree();
+          return { path: to };
+        }
+        const { text, version } = await apiGetText(rec.path);
+        const next = window.Bases.setFrontMatterValue(text, key, none ? null : toKey);
+        if (next !== text) await apiPut(rec.path, next, { ifMatch: version });
+        propsCache.delete(rec.path);
+        return { props: Object.assign({}, rec.props, { [key]: none ? null : toKey }) };
+      },
     });
   }
 
