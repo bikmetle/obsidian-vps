@@ -40,7 +40,7 @@ COOKIE = "notes_session"
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp"}
 IMAGE_MIME = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
               ".webp": "image/webp", ".avif": "image/avif", ".bmp": "image/bmp"}
-SHARE_TEXT_EXT = {".md", ".txt"}          # what a share link can show: notes, plain text and images (no drawings / bases)
+SHARE_TEXT_EXT = {".md", ".txt"}          # what a share link can show: notes, plain text, drawings (*.excalidraw.md) and images (no bases / canvas)
 
 LOCK = threading.Lock()
 
@@ -242,10 +242,10 @@ def ensure_parent_dirs(full):
 
 # ---------------------------------------------------------------- share links
 def share_kind(name):
-    """'markdown' | 'text' | 'image' for files that may be shared, else None."""
+    """'markdown' | 'drawing' | 'text' | 'image' for files that may be shared, else None."""
     low = name.lower()
     if low.endswith(".excalidraw.md"):
-        return None
+        return "drawing"
     ext = ext_of(low)
     if ext == ".md":
         return "markdown"
@@ -286,7 +286,7 @@ def op_share_create(rel):
     if not is_dir and not os.path.isfile(full):
         raise ApiError(404, "not a file or folder")
     if not is_dir and share_kind(parts[-1]) is None:
-        raise ApiError(415, "this file type can not be shared (notes, .txt and images only)")
+        raise ApiError(415, "this file type can not be shared (notes, drawings, .txt and images only)")
     path = "/".join(parts)
     data = shares_load()
     for token, rec in data.items():
@@ -348,9 +348,42 @@ def share_record(token):
     return rec
 
 
+def drawing_images(full):
+    """Names of the images a drawing embeds: the '<fileId>: [[name]]' lines of its '## Embedded Files' section."""
+    if os.path.getsize(full) > MAX_TEXT:
+        return set()
+    with open(full, encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    sec = re.search(r"^## Embedded Files[ \t]*\n(.*?)(?=^## |^#+ Drawing|^%%|\Z)", text, re.M | re.S)
+    if not sec:
+        return set()
+    names = (m.strip() for m in re.findall(r"^\w+:[ \t]*!?\[\[([^\]|#\n]+)", sec.group(1), re.M))
+    return {n for n in names if ext_of(n.lower()) in IMAGE_EXT}
+
+
+def find_image(name, drawing_dir):
+    """An embedded image's [[name]] as the viewer resolves it: next to the drawing, from the vault root, then by file name.
+    -> (full, parts) or ApiError 404. Dot entries and symlinks are never followed."""
+    for rel in ([name] if "/" in name else ["/".join(drawing_dir + [name]), name]):
+        try:
+            full, parts = resolve(rel, must_exist=True)
+            if os.path.isfile(full):
+                return full, parts
+        except ApiError:
+            pass
+    want = name.rsplit("/", 1)[-1].lower()
+    for dirpath, dirnames, filenames in os.walk(ROOT):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and not os.path.islink(os.path.join(dirpath, d)))
+        for f in sorted(filenames):
+            if f.lower() == want and not f.startswith("."):
+                return resolve(os.path.relpath(os.path.join(dirpath, f), ROOT), must_exist=True)
+    raise ApiError(404, "not found")
+
+
 def share_lookup(token, sub=None):
     """(full path, parts, kind) of what the token opens, or ApiError 404 (same answer for unknown, revoked and vanished).
-    File share: the file (sub is ignored). Folder share: kind 'folder' for the folder itself (sub None), else the file
+    File share: the file (sub is ignored, except for a drawing: there it names one of the images the drawing embeds, the
+    only other files such a link opens). Folder share: kind 'folder' for the folder itself (sub None), else the file
     <folder>/<sub>; sub is validated like any vault path, so it can not leave the folder (no '..', dotfiles, symlinks)."""
     rec = share_record(token)
     try:
@@ -359,6 +392,11 @@ def share_lookup(token, sub=None):
             kind = share_kind(parts[-1])
             if kind is None or not os.path.isfile(full):
                 raise ApiError(404, "not found")
+            if kind == "drawing" and sub is not None:
+                if sub not in drawing_images(full):
+                    raise ApiError(404, "not found")
+                full, parts = find_image(sub, parts[:-1])
+                return full, parts, "image"
             return full, parts, kind
         base, base_parts = resolve(rec["path"], must_exist=True)
         if not os.path.isdir(base):
@@ -418,6 +456,11 @@ SHARE_PAGE = """<!DOCTYPE html>
 
 PAGE_CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; "
             "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+# Pages that can show a drawing: Excalidraw needs inline styles, its fonts and blob/data images. Still no inline or remote
+# script, and no frames (embeddable elements in a drawing stay blank).
+DRAWING_CSP = ("default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; "
+               "img-src 'self' data: blob:; connect-src 'self' data: blob:; "
+               "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 
 
 def op_get(rel):
@@ -627,9 +670,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             ctype = IMAGE_MIME[ext_of(parts[-1])] if kind == "image" else "text/plain; charset=utf-8"
         else:
             name = parts[-1]
-            title = html.escape(name if kind in ("image", "folder") else re.sub(r"\.(md|txt)$", "", name, flags=re.I))
+            title = html.escape(name if kind in ("image", "folder") else re.sub(r"(\.excalidraw)?\.md$|\.txt$", "", name, flags=re.I))
             data = SHARE_PAGE.replace("__TITLE__", title).replace("__KIND__", kind).encode()
-            ctype, csp = "text/html; charset=utf-8", PAGE_CSP
+            ctype, csp = "text/html; charset=utf-8", DRAWING_CSP if kind in ("drawing", "folder") else PAGE_CSP
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))

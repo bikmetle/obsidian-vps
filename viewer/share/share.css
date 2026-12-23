@@ -20,6 +20,10 @@ h1#t { font-size:1.6rem; margin:0 0 18px; padding-bottom:10px; border-bottom:1px
 .muted { color:var(--muted); }
 .foot { margin-top:40px; font-size:13px; }
 
+/* ---- drawings ---- */
+body.wide main { max-width:none; }
+#doc .drawing { height:calc(100vh - 190px); min-height:420px; border:1px solid var(--line); border-radius:8px; overflow:hidden; }
+
 /* ---- folder share ---- */
 body.folder main { max-width:1180px; }
 #layout { display:block; }

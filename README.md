@@ -209,7 +209,7 @@ reloads. If the test fails it restores the backup. Re-run it after changing `ngi
 
 - Open `https://<your-domain>/notes/`, you are sent to the sign-in page; log in with the web user and see your notes.
 - Edit a note in Obsidian: it appears in the web view (reload).
-- **Share** on a note creates a public link; **Stop sharing** revokes it.
+- **Share** on a note or drawing creates a public link; **Stop sharing** revokes it. A shared drawing also shows the images embedded in it.
 
 ## Day-to-day
 

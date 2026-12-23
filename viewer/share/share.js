@@ -1,6 +1,7 @@
 // Public, read-only page for one shared file or one shared folder (/s/<token>). No editing, no vault access: it only
 // fetches <this url>/raw (file share), or <this url>/list and <this url>/raw?path=<file in the folder> (folder share).
 // Markdown is sanitized with DOMPurify and the page runs under a strict CSP (no inline script, no remote images).
+// Drawings (*.excalidraw.md) use the viewer's view-only Excalidraw bundle, served from /s-assets/excalidraw/.
 (() => {
   'use strict';
   const doc = document.getElementById('doc');
@@ -58,7 +59,7 @@
   function renderMarkdown(text, notePath) {
     text = text.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, '');           // strip YAML front matter
     const html = marked.parse(obsidianToMd(text, notePath), { gfm: true, breaks: true });
-    const clean = DOMPurify.sanitize(html, { USE_PROFILES: { html: true }, FORBID_TAGS: ['style', 'form', 'input'] });
+    const clean = DOMPurify.sanitize(html, { USE_PROFILES: { html: true }, FORBID_TAGS: ['style', 'form', 'input'], FORBID_ATTR: ['style'] });
     const tpl = document.createElement('template');
     tpl.innerHTML = clean;
     const dir = notePath ? dirOf(notePath) : '';
@@ -90,7 +91,62 @@
     doc.replaceChildren(tpl.content);
   }
 
+  // ---------------------------------------------------------------- drawings
+  const ASSETS = '/s-assets/excalidraw/';
+  let excaliLoaded;
+  let drawing = null;                  // the mounted canvas
+  let seq = 0;                         // bumped on every show(): a slow load must not overwrite a newer one
+
+  function loadExcalidraw() {          // ~8 MB bundle: only fetched when a drawing is opened
+    if (!excaliLoaded) {
+      window.EXCALIDRAW_ASSET_PATH = new URL(ASSETS, location.href).href;           // local fonts, no CDN
+      for (const file of ['excalidraw.css', 'fonts.css']) {
+        const css = document.createElement('link'); css.rel = 'stylesheet'; css.href = ASSETS + file;
+        document.head.append(css);
+      }
+      excaliLoaded = new Promise((resolve, reject) => {
+        const el = document.createElement('script'); el.src = ASSETS + 'excalidraw-render.js';
+        el.onload = resolve;
+        el.onerror = () => { excaliLoaded = null; reject(new Error('load')); };
+        document.head.append(el);
+      });
+    }
+    return excaliLoaded;
+  }
+
+  // Images embedded in a drawing. Folder share: only from inside the shared folder. Drawing share: the server hands out
+  // exactly the images the drawing embeds, by the name written in the drawing.
+  async function drawingImage(name, drawingPath) {
+    let path = name;
+    if (kind === 'folder') {
+      const dir = dirOf(drawingPath);
+      const exact = resolveRel(dir, name);
+      const f = (exact && byPath.get(exact)) || findByName(baseName(name), dir, true);
+      if (!f || f.kind !== 'image') return null;
+      path = f.path;
+    }
+    const r = await fetch(rawUrl(path), { credentials: 'omit', referrerPolicy: 'no-referrer' });
+    if (!r.ok) return null;
+    const blob = await r.blob();
+    const dataURL = await new Promise((res, rej) => {
+      const fr = new FileReader(); fr.onload = () => res(fr.result); fr.onerror = rej; fr.readAsDataURL(blob);
+    });
+    return { dataURL, mimeType: blob.type };
+  }
+
+  async function renderDrawing(md, path, mine) {
+    await loadExcalidraw();
+    if (mine !== seq) return;
+    const host = document.createElement('div'); host.className = 'drawing';
+    doc.replaceChildren(host);
+    const mounted = await window.ExcalidrawViewer.mount(host, md, { loadImage: (n) => drawingImage(n, path || '') });
+    if (mine !== seq) mounted.unmount(); else drawing = mounted;
+  }
+
   async function show(k, url, notePath) {
+    const mine = ++seq;
+    if (drawing) { drawing.unmount(); drawing = null; }
+    document.body.classList.toggle('wide', k === 'drawing');
     if (k === 'image') {
       const img = document.createElement('img'); img.src = url; img.alt = '';
       doc.replaceChildren(img);
@@ -100,7 +156,9 @@
       const r = await fetch(url, { credentials: 'omit', referrerPolicy: 'no-referrer' });
       if (!r.ok) return fail(r.status === 404 ? 'This link is no longer available.' : 'Could not load this file.');
       const text = await r.text();
-      if (k === 'markdown') renderMarkdown(text, notePath);
+      if (mine !== seq) return;
+      if (k === 'drawing') await renderDrawing(text, notePath, mine);
+      else if (k === 'markdown') renderMarkdown(text, notePath);
       else { const pre = document.createElement('pre'); pre.className = 'plain'; pre.textContent = text; doc.replaceChildren(pre); }
     } catch { fail('Could not load this page.'); }
   }
@@ -129,7 +187,7 @@
     for (const f of files) {
       const li = document.createElement('li'); li.dataset.path = f.path;
       const a = document.createElement('a'); a.href = '#/' + enc(f.path);
-      a.textContent = baseName(f.path).replace(/\.md$/i, '');
+      a.textContent = baseName(f.path).replace(/(\.excalidraw)?\.md$/i, '');
       li.append(a);
       ensureDir(dirOf(f.path)).append(li);
     }
@@ -156,11 +214,13 @@
     const f = path && byPath.get(path);
     markActive(f ? path : null);
     if (!f) {
+      seq++; if (drawing) { drawing.unmount(); drawing = null; }
+      document.body.classList.remove('wide');
       crumb.hidden = true; document.title = document.getElementById('t').textContent;
       return fail(path ? 'That file is not part of this share.' : files.length ? 'Choose a file from the list.' : 'There is nothing to show in this folder.');
     }
     crumb.textContent = f.path.split('/').join('  /  '); crumb.hidden = false;
-    document.title = baseName(f.path).replace(/\.(md|txt)$/i, '');
+    document.title = baseName(f.path).replace(/(\.excalidraw)?\.md$|\.txt$/i, '');
     window.scrollTo(0, 0);
     await show(f.kind, rawUrl(f.path), f.path);
   }

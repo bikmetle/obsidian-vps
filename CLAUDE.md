@@ -93,12 +93,17 @@ The web UI is **read-only**. The only thing that may change notes is the courier
 
 ## Share links (public, read-only, one file or one folder per URL)
 
-- In the viewer, **Share** (bar above a note/.txt/image) creates `https://labhealth.pro/s/<43-char token>`; anyone with the link sees that one
+- In the viewer, **Share** (bar above a note/drawing/.txt/image) creates `https://labhealth.pro/s/<43-char token>`; anyone with the link sees that one
   file, rendered read-only (`viewer/share/share.js`, markdown via marked + DOMPurify). No login. A 🔗 button on a folder row in the sidebar
-  (shown on hover) shares the **folder**: the page lists its notes / `.txt` / images recursively (dot entries and symlinks skipped), notes link to
+  (shown on hover) shares the **folder**: the page lists its notes / drawings / `.txt` / images recursively (dot entries and symlinks skipped), notes link to
   each other (`[[wikilinks]]`, relative links) and embedded images load, all confined to that folder. Vault root can't be shared.
-  The dialog also lists all links with **Stop sharing** (revokes immediately). Drawings (`*.excalidraw*`), `.canvas` and `.base` are never served.
-  In a *file* share, wiki links and images that are not `data:` are dropped.
+  The dialog also lists all links with **Stop sharing** (revokes immediately). `.canvas` and `.base` are never served.
+  In a *file* share of a note, wiki links and images that are not `data:` are dropped.
+- Drawings (`*.excalidraw.md`) are shown view-only with the viewer's Excalidraw bundle (public at `/s-assets/excalidraw/`; ~3 MB gzip on
+  a first visit). A drawing *file* share also opens exactly the images listed in that drawing's `## Embedded Files`
+  (`/s/<token>/raw?path=<name as written>`), wherever they are in the vault; in a folder share, images outside the folder stay hidden.
+  Visitors get the whole `.md` file. Drawing and folder pages run a looser CSP (`DRAWING_CSP`: inline styles, data/blob images); note pages
+  keep the strict one. Excalidraw's CDN font fallback is blocked by the CSP (console noise; the local fonts are used).
 - Backend: `notes-api` (`/notes/api/share` POST/DELETE, `/notes/api/shares` GET need a session; public `GET /s/<token>` page, `/s/<token>/raw`,
   and for folders `/s/<token>/list` + `/s/<token>/raw?path=<file in folder>`, the path validated like any vault path: no `..`, dotfiles, symlinks).
   Tokens live in `~/obsidian-sync/shares/shares.json` (mode 600, mounted at `/shares`, git-ignored, outside the vault; folder records have
@@ -106,7 +111,7 @@ The web UI is **read-only**. The only thing that may change notes is the courier
   404s until revoked, and a new file at the same path is served by the old link again.
   A damaged `shares.json` fails closed (500). Public routes still require nginx's secret header + host.
 - nginx (`nginx/notes.conf`): `location ^~ /s/` (GET only, no login) and `/s-assets/` (share.js/css + the two vendor libs only).
-  Deploy: scp `server.py`, `compose.yaml`, `nginx/notes.conf`, `viewer/{index.html,app.js,app.css}`, `viewer/share/*`; `mkdir -p ~/obsidian-sync/shares`;
+  Deploy: scp `server.py`, `compose.yaml`, `nginx/notes.conf`, `viewer/{index.html,app.js,app.css}`, `viewer/share/*` (+ the built `viewer/vendor/excalidraw/`); `mkdir -p ~/obsidian-sync/shares`;
   `docker compose up -d notes-api`; `sudo bash ~/obsidian-sync/nginx/install.sh` (only when nginx/notes.conf changed).
 - No rate limit on `/s/` (would need an http-level `limit_req_zone`); the 256-bit token is the protection.
 

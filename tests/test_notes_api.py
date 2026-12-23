@@ -1,4 +1,4 @@
-import hashlib, http.client, time, importlib.util, json, os, shutil, subprocess, sys, tempfile, threading, unittest, http.server
+import hashlib, http.client, time, importlib.util, json, os, shutil, subprocess, sys, tempfile, threading, unittest, http.server, urllib.parse
 
 TMP = tempfile.mkdtemp()
 ROOT, TRASH, QUEUE = os.path.join(TMP, "vault"), os.path.join(TMP, "trash"), os.path.join(TMP, "queue")
@@ -300,7 +300,7 @@ class T(unittest.TestCase):
 
     def test_share_rules(self):
         pub = {"Host": "example.test", "X-Notes-Secret": "s" * 32}
-        for name, data in (("d.excalidraw.md", b"x"), ("c.canvas", b"{}"), ("b.base", b"x"), ("s.excalidraw", b"{}")):
+        for name, data in (("c.canvas", b"{}"), ("b.base", b"x"), ("s.excalidraw", b"{}")):
             self.write(name, data)
             self.assertEqual(self.share(name)[0], 415, name)
         self.assertEqual(self.share("missing.md")[0], 404)
@@ -324,6 +324,36 @@ class T(unittest.TestCase):
         page = self.req("GET", "/s/" + js["token"], base=pub)[2]
         self.assertNotIn(b"<script>x", page); self.assertIn(b"&lt;script&gt;x", page)
 
+    def test_share_drawing(self):
+        pub = {"Host": "example.test", "X-Notes-Secret": "s" * 32}
+        self.write("My Drawing.excalidraw.md", b"# Excalidraw Data")
+        s, js = self.share("My Drawing.excalidraw.md"); self.assertEqual(s, 200)
+        s, _, page, r = self.req("GET", "/s/" + js["token"], base=pub)
+        self.assertIn(b'data-kind="drawing"', page); self.assertIn(b"<title>My Drawing</title>", page)
+        csp = r.getheader("Content-Security-Policy")
+        self.assertIn("script-src 'self';", csp); self.assertIn("style-src 'self' 'unsafe-inline'", csp)
+        s, _, data, r = self.req("GET", "/s/" + js["token"] + "/raw", base=pub)
+        self.assertEqual((s, data, r.getheader("Content-Type")), (200, b"# Excalidraw Data", "text/plain; charset=utf-8"))
+        # the link also opens the images the drawing embeds, and nothing else
+        os.makedirs(os.path.join(ROOT, "att"), exist_ok=True)
+        for name in ("att/in.png", "att/other.png"):
+            self.write(name, b"PNG " + name.encode())
+        self.write("secret.md", b"top secret")
+        self.write("e.excalidraw.md", b"# Excalidraw Data\n\n## Embedded Files\nab12: [[in.png]]\n\ncd34: [[secret.md]]\n\n"
+                   b"ef56: [[.hidden.png]]\n\n%%\n## Drawing\n")
+        self.write(".hidden.png", b"hidden")
+        s, js = self.share("e.excalidraw.md")
+        raw = "/s/" + js["token"] + "/raw?path="
+        s, _, data, r = self.req("GET", raw + "in.png", base=pub)
+        self.assertEqual((s, data, r.getheader("Content-Type")), (200, b"PNG att/in.png", "image/png"))
+        for other in ("other.png", "att/other.png", "att/in.png", "secret.md", ".hidden.png", "e.excalidraw.md", "../in.png"):
+            self.assertEqual(self.req("GET", raw + urllib.parse.quote(other), base=pub)[0], 404, other)
+        # notes keep the stricter policy
+        self.write("n.md", b"hi")
+        s, js = self.share("n.md")
+        r = self.req("GET", "/s/" + js["token"], base=pub)[3]
+        self.assertNotIn("unsafe-inline", r.getheader("Content-Security-Policy"))
+
     def test_share_folder(self):
         pub = {"Host": "example.test", "X-Notes-Secret": "s" * 32}
         def w(rel, data=b"x"):
@@ -340,8 +370,8 @@ class T(unittest.TestCase):
         # list: recursive, shareable types only, no dot entries / symlinks / tmp files
         s, lst, _, r = get("/s/" + tok + "/list")
         self.assertEqual(s, 200); self.assertEqual(lst["name"], "Pub"); self.assertFalse(lst["truncated"])
-        self.assertEqual([f["path"] for f in lst["files"]], ["One.md", "sub/deep/pic.png", "sub/Two.txt"])
-        self.assertEqual([f["kind"] for f in lst["files"]], ["markdown", "image", "text"])
+        self.assertEqual([f["path"] for f in lst["files"]], ["d.excalidraw.md", "One.md", "sub/deep/pic.png", "sub/Two.txt"])
+        self.assertEqual([f["kind"] for f in lst["files"]], ["drawing", "markdown", "image", "text"])
         self.assertNotIn(b"Pub/", get("/s/" + tok + "/list")[2])                               # vault path not leaked
         # page
         s, _, page, r = get("/s/" + tok); self.assertEqual(s, 200); self.assertIn(b'data-kind="folder"', page)
@@ -353,7 +383,7 @@ class T(unittest.TestCase):
         s, _, data, r = get(q("sub/deep/pic.png")); self.assertEqual((s, data, r.getheader("Content-Type")), (200, b"PNG", "image/png"))
         # everything else is a plain 404/400-as-404: escapes, siblings, dotfiles, symlinks, other types, folders
         for bad in ("../Private.md", "sub/../../Private.md", "../Pub2/Other.md", "/Private.md", "/etc/passwd", "..", "", ".secret.md",
-                    ".hidden/in.md", "link.md", "linkdir/Other.md", "board.canvas", "d.excalidraw.md", "x.base", "sub", "sub/", "missing.md",
+                    ".hidden/in.md", "link.md", "linkdir/Other.md", "board.canvas", "x.base", "sub", "sub/", "missing.md",
                     "sub//Two.txt", "sub/./Two.txt", "sub\\Two.txt", "%2e%2e/Private.md", "Pub/One.md"):
             self.assertEqual(get(q(bad))[0], 404, bad)
         self.assertEqual(get("/s/" + tok + "/raw?path=One.md&path=../Private.md")[2], b"# one")      # first value only, still inside

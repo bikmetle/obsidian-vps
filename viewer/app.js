@@ -55,7 +55,7 @@
     bar.title.title = state.path || '';
     bar.status.textContent = state.status;
     bar.status.className = 'muted ' + state.statusKind;
-    bar.share.hidden = !(state.path && SHAREABLE.test(state.path) && !EXCALI.test(state.path));
+    bar.share.hidden = !(state.path && SHAREABLE.test(state.path));
     main.classList.toggle('drawing', state.kind === 'drawing');
   }
 
@@ -289,8 +289,8 @@
     const name = t && t.path.split('/').pop();
     if (t) {
       if (mine) cur.replaceChildren(mk('p', { textContent: t.dir
-          ? 'Anyone with this link can read every note, text file and image in "' + name + '", including its subfolders (not edit, not see anything outside it):'
-          : 'Anyone with this link can read the saved version of "' + name + '" (not edit, not browse other files):' }), linkRow(mine, false));
+          ? 'Anyone with this link can read every note, drawing, text file and image in "' + name + '", including its subfolders (not edit, not see anything outside it):'
+          : 'Anyone with this link can read the saved version of "' + name + '" (not edit, not browse other files)' + (EXCALI.test(t.path) ? ' and the images embedded in it:' : ':') }), linkRow(mine, false));
       else {
         const make = mk('button', { type: 'button', className: 'primary', textContent: t.dir ? 'Create read-only folder link' : 'Create read-only link' });
         make.addEventListener('click', async () => {
@@ -298,7 +298,7 @@
           try { await shareApi('POST', 'api/share', { path: t.path }); await renderShare(); }
           catch (e) { make.disabled = false; alert('Could not create link: ' + errText(e)); }
         });
-        cur.replaceChildren(mk('p', { textContent: (t.dir ? 'Folder "' : '"') + name + '" is not shared yet.' + (t.dir ? ' The link will show all notes, .txt files and images inside it, including subfolders, as they are saved.' : '') }), make);
+        cur.replaceChildren(mk('p', { textContent: (t.dir ? 'Folder "' : '"') + name + '" is not shared yet.' + (t.dir ? ' The link will show all notes, drawings, .txt files and images inside it, including subfolders, as they are saved.' : '') }), make);
       }
     } else cur.replaceChildren();
     all.className = shares.length ? '' : 'muted';
@@ -307,7 +307,7 @@
 
   async function openShare(target) {            // target: { path, dir }; default = the open file
     shareTarget = target && target.path ? target
-      : state.path && SHAREABLE.test(state.path) && !EXCALI.test(state.path) ? { path: state.path, dir: false } : null;
+      : state.path && SHAREABLE.test(state.path) ? { path: state.path, dir: false } : null;
     if (!shareTarget) return;
     $('#share-cur').replaceChildren(); $('#share-all').textContent = 'Loading…';
     dlg.showModal();
