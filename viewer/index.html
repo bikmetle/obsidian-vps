@@ -25,11 +25,19 @@
     <button id="b-edit" type="button">Edit</button>
     <button id="b-save" type="button" class="primary">Save</button>
     <button id="b-close" type="button">Close editor</button>
+    <button id="b-share" type="button" title="Create a read-only link to this file for someone else">Share</button>
     <button id="b-rename" type="button">Rename</button>
     <button id="b-delete" type="button" class="danger">Delete</button>
   </div>
   <article id="doc"><p class="muted">Select a note.</p></article>
 </main>
+<dialog id="share-dlg">
+  <h3>Share read-only</h3>
+  <div id="share-cur"></div>
+  <h4>All shared links</h4>
+  <div id="share-all" class="muted">Loading…</div>
+  <div class="dlg-foot"><button id="share-close" type="button">Close</button></div>
+</dialog>
 <script src="vendor/marked.umd.js"></script>
 <script src="vendor/purify.min.js"></script>
 <script src="vendor/js-yaml.min.js"></script>

@@ -3,7 +3,8 @@ import hashlib, http.client, importlib.util, json, os, shutil, sys, tempfile, th
 TMP = tempfile.mkdtemp()
 ROOT, TRASH = os.path.join(TMP, "vault"), os.path.join(TMP, "trash")
 os.makedirs(ROOT)
-os.environ.update(NOTES_ROOT=ROOT, NOTES_TRASH=TRASH, NOTES_API_SECRET="s" * 32, NOTES_ALLOWED_HOSTS="example.test", NOTES_KEEP_VERSIONS="3")
+SHARES = os.path.join(TMP, "shares", "shares.json")
+os.environ.update(NOTES_SHARES_FILE=SHARES, NOTES_ROOT=ROOT, NOTES_TRASH=TRASH, NOTES_API_SECRET="s" * 32, NOTES_ALLOWED_HOSTS="example.test", NOTES_KEEP_VERSIONS="3")
 spec = importlib.util.spec_from_file_location("server", os.path.join(os.path.dirname(__file__), "..", "notes-api", "server.py"))
 server = importlib.util.module_from_spec(spec); spec.loader.exec_module(server)
 
@@ -27,6 +28,7 @@ class T(unittest.TestCase):
             p = os.path.join(ROOT, n)
             shutil.rmtree(p) if os.path.isdir(p) and not os.path.islink(p) else os.remove(p)
         shutil.rmtree(TRASH, ignore_errors=True)
+        shutil.rmtree(os.path.dirname(SHARES), ignore_errors=True)
 
     def req(self, method, url, body=None, headers=None, base=H):
         c = http.client.HTTPConnection("127.0.0.1", self.port)
@@ -188,6 +190,96 @@ class T(unittest.TestCase):
         no_secret = {k: v for k, v in H.items() if k != "X-Notes-Secret"}
         self.assertEqual(self.req("GET", "/notes/api/index", base=no_secret)[0], 403)
         self.assertEqual(self.req("POST", "/notes/api/index")[0], 404)
+
+    # -- share links -------------------------------------------------------------------------------
+    def share(self, path):
+        s, js, *_ = self.req("POST", "/notes/api/share", json.dumps({"path": path}).encode(), {"Content-Type": "application/json"})
+        return s, js
+
+    def test_share_lifecycle(self):
+        self.put("Folder/My Note.md", b"# Hi\n[[secret]]", **{"If-None-Match": "*"})
+        open(os.path.join(ROOT, "Other.md"), "w").write("private")
+        s, js = self.share("Folder/My Note.md")
+        self.assertEqual(s, 200); self.assertFalse(js["existing"])
+        tok = js["token"]
+        self.assertRegex(tok, r"^[A-Za-z0-9_-]{43}$")
+        self.assertEqual(oct(os.stat(SHARES).st_mode & 0o777), "0o600")
+        self.assertEqual(self.share("Folder/My Note.md")[1], {**js, "existing": True})       # one link per file
+        # the PUBLIC side needs neither X-Requested-With nor Origin, only nginx's secret + host
+        pub = {"Host": "example.test", "X-Notes-Secret": "s" * 32}
+        s, _, data, r = self.req("GET", "/s/" + tok + "/raw", base=pub)
+        self.assertEqual((s, data), (200, b"# Hi\n[[secret]]"))
+        self.assertTrue(r.getheader("Content-Type").startswith("text/plain"))
+        self.assertIn("sandbox", r.getheader("Content-Security-Policy"))
+        self.assertEqual(r.getheader("Referrer-Policy"), "no-referrer")
+        s, _, page, r = self.req("GET", "/s/" + tok, base=pub)
+        self.assertEqual(s, 200); self.assertIn(b'data-kind="markdown"', page); self.assertIn(b"<title>My Note</title>", page)
+        self.assertNotIn(b"Folder", page); self.assertNotIn(tok.encode(), page)               # no path / token echoed
+        self.assertIn("script-src 'self'", r.getheader("Content-Security-Policy"))
+        # the token opens that one file and nothing else
+        for bad in ("/s/" + tok + "/../Other.md", "/s/" + tok + "/raw/x", "/s/" + tok[:-1], "/s/" + tok + "x", "/s/", "/s/..%2fOther.md"):
+            self.assertIn(self.req("GET", bad, base=pub)[0], (403, 404), bad)
+        self.assertEqual(self.req("GET", "/s/" + "A" * 43 + "/raw", base=pub)[0], 404)
+        self.assertEqual(self.req("PUT", "/s/" + tok + "/raw", b"x", base=pub)[0], 403)         # read-only
+        # no secret / wrong host: not reachable around nginx
+        self.assertEqual(self.req("GET", "/s/" + tok + "/raw", base={"Host": "example.test"})[0], 403)
+        self.assertEqual(self.req("GET", "/s/" + tok + "/raw", base=dict(pub, Host="evil.test"))[0], 403)
+        # content is live; rename keeps the link; admin list
+        self.put("Folder/My Note.md", b"v2", **{"If-Match": sha(b"# Hi\n[[secret]]")})
+        self.assertEqual(self.req("GET", "/s/" + tok + "/raw", base=pub)[2], b"v2")
+        self.assertEqual(self.req("POST", "/notes/api/move", json.dumps({"from": "Folder/My Note.md", "to": "Moved.md"}).encode())[0], 200)
+        self.assertEqual(self.req("GET", "/s/" + tok + "/raw", base=pub)[2], b"v2")
+        s, js, *_ = self.req("GET", "/notes/api/shares")
+        self.assertEqual([(e["path"], e["exists"]) for e in js["shares"]], [("Moved.md", True)])
+        # list / create / revoke are behind the full gate
+        no_secret = {k: v for k, v in H.items() if k != "X-Notes-Secret"}
+        self.assertEqual(self.req("GET", "/notes/api/shares", base=no_secret)[0], 403)
+        self.assertEqual(self.req("POST", "/notes/api/share", b"{}", base=dict(H, Origin="https://evil.test"))[0], 403)
+        self.assertEqual(self.req("DELETE", "/notes/api/share?token=" + tok, base=dict(H, Origin="https://evil.test"))[0], 403)
+        # revoke
+        self.assertEqual(self.req("DELETE", "/notes/api/share?token=bad")[0], 400)
+        self.assertEqual(self.req("DELETE", "/notes/api/share?token=" + tok)[0], 200)
+        self.assertEqual(self.req("GET", "/s/" + tok + "/raw", base=pub)[0], 404)
+        self.assertEqual(self.req("GET", "/s/" + tok, base=pub)[0], 404)
+        self.assertEqual(self.req("DELETE", "/notes/api/share?token=" + tok)[0], 404)
+
+    def test_share_rules(self):
+        pub = {"Host": "example.test", "X-Notes-Secret": "s" * 32}
+        for name, data in (("d.excalidraw.md", b"x"), ("c.canvas", b"{}"), ("b.base", b"x"), ("s.excalidraw", b"{}")):
+            self.put(name, data, **{"If-None-Match": "*"})
+            self.assertEqual(self.share(name)[0], 415, name)
+        self.assertEqual(self.share("missing.md")[0], 404)
+        self.assertEqual(self.share("../etc/passwd")[0], 400)
+        self.assertEqual(self.share(".obsidian/app.json")[0], 400)
+        self.assertEqual(self.share("")[0], 400)
+        os.makedirs(os.path.join(ROOT, "dir.md")); self.assertEqual(self.share("dir.md")[0], 404)
+        # an image is shared as an image with its own mime type
+        self.put("pic.png", b"\x89PNG fake", **{"If-None-Match": "*"})
+        s, js = self.share("pic.png"); self.assertEqual(s, 200)
+        s, _, data, r = self.req("GET", "/s/" + js["token"] + "/raw", base=pub)
+        self.assertEqual((s, data, r.getheader("Content-Type")), (200, b"\x89PNG fake", "image/png"))
+        self.assertIn(b'data-kind="image"', self.req("GET", "/s/" + js["token"], base=pub)[2])
+        # a shared file that is replaced by a symlink to something private, or a type that is no longer shareable, is not served
+        s, js = self.share("pic.png")
+        os.remove(os.path.join(ROOT, "pic.png")); os.symlink("/etc/hostname", os.path.join(ROOT, "pic.png"))
+        self.assertEqual(self.req("GET", "/s/" + js["token"] + "/raw", base=pub)[0], 404)
+        # title is escaped in the page
+        self.put("<script>x.md", b"hi", **{"If-None-Match": "*"})
+        s, js = self.share("<script>x.md")
+        page = self.req("GET", "/s/" + js["token"], base=pub)[2]
+        self.assertNotIn(b"<script>x", page); self.assertIn(b"&lt;script&gt;x", page)
+
+    def test_share_removed_with_file_and_damaged_store(self):
+        pub = {"Host": "example.test", "X-Notes-Secret": "s" * 32}
+        self.put("gone.md", b"x", **{"If-None-Match": "*"})
+        tok = self.share("gone.md")[1]["token"]
+        self.assertEqual(self.req("DELETE", "/notes/api/file?path=gone.md", headers={"If-Match": sha(b"x")})[0], 200)
+        self.assertEqual(self.req("GET", "/notes/api/shares")[2], b'{"shares": []}')           # link dropped with the file
+        self.put("gone.md", b"new", **{"If-None-Match": "*"})
+        self.assertEqual(self.req("GET", "/s/" + tok + "/raw", base=pub)[0], 404)             # re-created file is not exposed
+        # a damaged store fails closed
+        os.makedirs(os.path.dirname(SHARES), exist_ok=True); open(SHARES, "w").write("{broken")
+        self.assertEqual(self.req("GET", "/s/" + tok + "/raw", base=pub)[0], 500)
 
 
 if __name__ == "__main__":

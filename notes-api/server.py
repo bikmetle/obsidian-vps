@@ -9,8 +9,12 @@ from the web. Design rules:
     (or If-None-Match: * to create). A stale version gets 409 and nothing is written.
   * Nothing is destroyed: overwritten/deleted files are first copied to the trash dir (outside the vault).
   * Paths are confined to the vault root: no '..', no dotfiles, no symlinks.
+
+Share links: /notes/api/share(s) (behind basic auth) create / list / revoke a random token for ONE file. The public,
+read-only side is /s/<token> (small HTML page) and /s/<token>/raw (the file). nginx exposes only /s/ without basic auth;
+the token is the only credential, so it is 256 random bits, revocable, and maps to exactly one path (never a folder).
 """
-import hashlib, hmac, http.server, json, os, re, shutil, stat, sys, threading, time, urllib.parse
+import hashlib, hmac, html, http.server, json, os, re, secrets, shutil, stat, sys, threading, time, urllib.parse
 
 ROOT = os.path.realpath(os.environ.get("NOTES_ROOT", "/notes"))
 TRASH = os.environ.get("NOTES_TRASH", "/trash")
@@ -21,9 +25,14 @@ MAX_TEXT = 20 * 1024 * 1024
 MAX_IMAGE = 15 * 1024 * 1024
 QUEUE = os.environ.get("NOTES_SYNC_QUEUE", "")  # spool dir read by the bridge; empty = bridge watches the folder itself
 TMP_SUFFIX = ".websave.tmp"  # the sync bridge ignores this pattern
+SHARES_FILE = os.environ.get("NOTES_SHARES_FILE", "/shares/shares.json")  # {token: {"path", "created"}}; outside the vault
+TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{43}")
 
 TEXT_EXT = {".md", ".txt", ".canvas", ".base", ".excalidraw", ".excalidrawlib"}
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp"}
+IMAGE_MIME = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
+              ".webp": "image/webp", ".avif": "image/avif", ".bmp": "image/bmp"}
+SHARE_TEXT_EXT = {".md", ".txt"}          # what a share link can show: notes, plain text and images (no drawings / bases)
 
 LOCK = threading.Lock()
 
@@ -111,6 +120,136 @@ def ensure_parent_dirs(full):
             if os.path.lexists(cur):
                 raise ApiError(409, "a file is in the way: " + p)
             os.mkdir(cur, 0o755)
+
+
+# ---------------------------------------------------------------- share links
+def share_kind(name):
+    """'markdown' | 'text' | 'image' for files that may be shared, else None."""
+    low = name.lower()
+    if low.endswith(".excalidraw.md"):
+        return None
+    ext = ext_of(low)
+    if ext == ".md":
+        return "markdown"
+    if ext == ".txt":
+        return "text"
+    return "image" if ext in IMAGE_EXT else None
+
+
+def shares_load():
+    try:
+        with open(SHARES_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        raise RuntimeError("shares file unreadable: %r" % (e,))   # fail closed: never treat a damaged file as "no shares"
+
+
+def shares_save(data):
+    os.makedirs(os.path.dirname(SHARES_FILE), exist_ok=True)
+    tmp = SHARES_FILE + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=1)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, SHARES_FILE)
+
+
+def share_entry(token, rec):
+    return {"token": token, "path": rec["path"], "created": rec["created"]}
+
+
+def op_share_create(rel):
+    full, parts = resolve(rel, must_exist=True)
+    if not os.path.isfile(full):
+        raise ApiError(404, "not a file")
+    if share_kind(parts[-1]) is None:
+        raise ApiError(415, "this file type can not be shared (notes, .txt and images only)")
+    path = "/".join(parts)
+    data = shares_load()
+    for token, rec in data.items():
+        if rec.get("path") == path:                      # one link per file; revoke it to get a new one
+            return {**share_entry(token, rec), "existing": True}
+    token = secrets.token_urlsafe(32)                    # 43 chars, 256 bits
+    data[token] = {"path": path, "created": int(time.time())}
+    shares_save(data)
+    return {**share_entry(token, data[token]), "existing": False}
+
+
+def op_share_list():
+    data = shares_load()
+    out = []
+    for token, rec in data.items():
+        e = share_entry(token, rec)
+        try:
+            full, _ = resolve(rec["path"], must_exist=True)
+            e["exists"] = os.path.isfile(full)
+        except ApiError:
+            e["exists"] = False
+        out.append(e)
+    out.sort(key=lambda e: e["created"], reverse=True)
+    return {"shares": out}
+
+
+def op_share_revoke(token):
+    if not isinstance(token, str) or not TOKEN_RE.fullmatch(token):
+        raise ApiError(400, "invalid token")
+    data = shares_load()
+    if token not in data:
+        raise ApiError(404, "no such share")
+    del data[token]
+    shares_save(data)
+    return {"revoked": token}
+
+
+def shares_repath(src, dst):
+    """A file was renamed/moved/deleted through the API: keep its links pointing at it (dst) or drop them (dst None)."""
+    try:
+        data = shares_load()
+        changed = False
+        for token in list(data):
+            if data[token].get("path") == src:
+                changed = True
+                if dst is None:
+                    del data[token]
+                else:
+                    data[token]["path"] = dst
+        if changed:
+            shares_save(data)
+    except (RuntimeError, OSError) as e:          # the file operation already happened; don't report it as failed
+        sys.stderr.write("share bookkeeping failed (%s -> %s): %r\n" % (src, dst, e))
+
+
+def share_lookup(token):
+    """(full path, parts, kind) of the shared file, or ApiError 404 (same answer for unknown, revoked and vanished)."""
+    rec = shares_load().get(token) if TOKEN_RE.fullmatch(token) else None
+    if not rec:
+        raise ApiError(404, "not found")
+    try:
+        full, parts = resolve(rec["path"], must_exist=True)
+    except ApiError:
+        raise ApiError(404, "not found")
+    kind = share_kind(parts[-1])
+    if kind is None or not os.path.isfile(full):
+        raise ApiError(404, "not found")
+    return full, parts, kind
+
+
+SHARE_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow"><meta name="referrer" content="no-referrer">
+<title>__TITLE__</title><link rel="stylesheet" href="/s-assets/share.css"></head>
+<body data-kind="__KIND__"><main><h1 id="t">__TITLE__</h1><article id="doc"><p class="muted">Loading…</p></article>
+<p class="foot muted">Shared read-only.</p></main>
+<script src="/s-assets/marked.js"></script><script src="/s-assets/purify.js"></script><script src="/s-assets/share.js"></script>
+</body></html>
+"""
+
+PAGE_CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; "
+            "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 
 
 def op_get(rel):
@@ -230,6 +369,7 @@ def op_delete(rel, if_match):
     stash(full, "/".join(parts), "deleted")
     os.remove(full)
     enqueue("delete", "/".join(parts))
+    shares_repath("/".join(parts), None)
     return {"deleted": "/".join(parts)}
 
 
@@ -244,6 +384,7 @@ def op_move(src_rel, dst_rel):
         raise ApiError(400, "keep the same file extension")
     ensure_parent_dirs(dst)
     os.rename(src, dst)
+    shares_repath("/".join(sp), "/".join(dp))
     enqueue("delete", "/".join(sp))
     enqueue("put", "/".join(dp))
     return {"moved": "/".join(dp)}
@@ -284,6 +425,37 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if self.headers.get("Sec-Fetch-Site", "same-origin") not in ("same-origin", "none"):
                 raise ApiError(403, "cross-site request")
 
+    def check_public_gate(self):
+        """Public share routes: still only reachable through nginx (secret) and the right host; no other checks."""
+        if not SECRET or not hmac.compare_digest(self.headers.get("X-Notes-Secret", ""), SECRET):
+            raise ApiError(403, "forbidden")
+        if (self.headers.get("Host") or "").split(":")[0].lower() not in ALLOWED_HOSTS:
+            raise ApiError(403, "bad host")
+
+    def send_share(self, token, raw):
+        full, parts, kind = share_lookup(token)
+        if raw:
+            if os.path.getsize(full) > 50 * 1024 * 1024:
+                raise ApiError(413, "file too large")
+            with open(full, "rb") as f:
+                data = f.read()
+            ctype = IMAGE_MIME[ext_of(parts[-1])] if kind == "image" else "text/plain; charset=utf-8"
+            csp = "sandbox; default-src 'none'; img-src 'self' data:"
+        else:
+            title = html.escape(re.sub(r"\.(md|txt)$", "", parts[-1], flags=re.I) if kind != "image" else parts[-1])
+            data = SHARE_PAGE.replace("__TITLE__", title).replace("__KIND__", kind).encode()
+            ctype, csp = "text/html; charset=utf-8", PAGE_CSP
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Content-Security-Policy", csp)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Robots-Tag", "noindex, nofollow")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
     def query_path(self):
         q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query, keep_blank_values=True)
         vals = q.get("path", [])
@@ -306,6 +478,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def dispatch(self, method):
         route = urllib.parse.urlparse(self.path).path
         try:
+            pub = re.fullmatch(r"/s/([A-Za-z0-9_-]{43})(/raw)?", route)
+            if pub and method == "GET":
+                self.check_public_gate()
+                self.send_share(pub.group(1), bool(pub.group(2)))
+                return
             self.check_gate(mutating=method != "GET")
             if route == "/notes/api/file" and method == "GET":
                 data, version = op_get(self.query_path())
@@ -329,6 +506,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 rel = self.query_path()
                 with LOCK:
                     res = op_delete(rel, self.headers.get("If-Match", "").strip('"'))
+                self.send_json(200, res)
+            elif route == "/notes/api/shares" and method == "GET":
+                self.send_json(200, op_share_list())
+            elif route == "/notes/api/share" and method == "POST":
+                body = json.loads(self.read_body(4096) or b"{}")
+                with LOCK:
+                    res = op_share_create(body.get("path"))
+                self.send_json(200, res)
+            elif route == "/notes/api/share" and method == "DELETE":
+                q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                with LOCK:
+                    res = op_share_revoke((q.get("token") or [""])[0])
                 self.send_json(200, res)
             elif route == "/notes/api/move" and method == "POST":
                 body = json.loads(self.read_body(4096) or b"{}")

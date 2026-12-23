@@ -109,3 +109,12 @@ button.danger:hover:not(:disabled) { border-color:#cf222e; color:#cf222e; }
 #side-show:hover { opacity:1; }
 #side-show[hidden] { display:none; }
 body.side-hidden #side { display:none; }
+
+/* ---- share dialog ---- */
+#share-dlg { width:min(640px, 94vw); border:1px solid var(--line); border-radius:10px; background:var(--bg); color:var(--fg); padding:16px 20px; }
+#share-dlg::backdrop { background:rgba(0,0,0,.45); }
+#share-dlg h3 { margin:0 0 8px; } #share-dlg h4 { margin:18px 0 6px; font-size:14px; color:var(--muted); }
+.share-row { margin:8px 0; } .share-path { font-size:13px; overflow-wrap:anywhere; }
+.share-ctl { display:flex; gap:6px; margin-top:4px; }
+.share-ctl input { flex:1; min-width:0; padding:4px 8px; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--fg); font:13px ui-monospace,Menlo,Consolas,monospace; }
+.dlg-foot { text-align:right; margin-top:16px; }

@@ -21,11 +21,12 @@
   });
   try { if (localStorage.getItem(sideKey)) setSide(true); } catch {}
   const bar = { root: $('#bar'), title: $('#bar-title'), status: $('#bar-status'),
-    edit: $('#b-edit'), save: $('#b-save'), close: $('#b-close'), rename: $('#b-rename'), del: $('#b-delete') };
+    edit: $('#b-edit'), save: $('#b-save'), close: $('#b-close'), rename: $('#b-rename'), del: $('#b-delete'), share: $('#b-share') };
   const enc = (p) => p.split('/').map(encodeURIComponent).join('/');
   const IMG = /\.(png|jpe?g|gif|svg|webp|avif|bmp)$/i;
   const EXCALI = /\.excalidraw\.md$/i;
   const EDITABLE = /\.(md|txt|canvas|base)$/i;                  // keep in sync with TEXT_EXT in notes-api/server.py
+  const SHAREABLE = /\.(md|txt|png|jpe?g|gif|webp|avif|bmp)$/i;   // keep in sync with share_kind() in notes-api/server.py
   const BINARY = /\.(pdf|docx?|xlsx?|ods|odt|odp|pptx?|zip|7z|rar|gz|mp3|m4a|wav|ogg|mp4|mov|mkv|webm|epub|sqlite|bin)$/i;
   const dirCache = new Map();
 
@@ -48,6 +49,7 @@
     bar.save.hidden = !(state.editing || drawing);
     bar.save.disabled = drawing ? false : !state.dirty;
     bar.close.hidden = !state.editing;
+    bar.share.hidden = !(state.path && SHAREABLE.test(state.path) && !EXCALI.test(state.path));
     main.classList.toggle('drawing', drawing);
   }
 
@@ -456,6 +458,67 @@
     } catch (e) { alert('Could not delete: ' + errText(e)); }
   }
 
+  // ---------------------------------------------------------------- share links (public, read-only, one file per random URL)
+  const dlg = $('#share-dlg');
+  const shareUrl = (token) => location.origin + '/s/' + token;
+  const mk = (tag, props, ...kids) => { const e = Object.assign(document.createElement(tag), props || {}); e.append(...kids); return e; };
+
+  async function shareApi(method, url, body) {
+    return (await api(method, url, body === undefined ? {} : { body: JSON.stringify(body), headers: { 'Content-Type': 'application/json' } })).json();
+  }
+
+  function linkRow(share, withPath) {
+    const input = mk('input', { type: 'text', readOnly: true, value: shareUrl(share.token) });
+    input.addEventListener('focus', () => input.select());
+    const copy = mk('button', { type: 'button', textContent: 'Copy' });
+    copy.addEventListener('click', async () => {
+      try { await navigator.clipboard.writeText(input.value); copy.textContent = 'Copied'; }
+      catch { input.select(); copy.textContent = 'Press Ctrl+C'; }
+      setTimeout(() => { copy.textContent = 'Copy'; }, 2000);
+    });
+    const stop = mk('button', { type: 'button', textContent: 'Stop sharing', className: 'danger' });
+    stop.addEventListener('click', async () => {
+      if (!confirm('Stop sharing "' + share.path + '"?\n\nThe link stops working immediately for everyone who has it.')) return;
+      try { await shareApi('DELETE', 'api/share?token=' + encodeURIComponent(share.token)); await renderShare(); }
+      catch (e) { alert('Could not stop sharing: ' + errText(e)); }
+    });
+    const row = mk('div', { className: 'share-row' });
+    if (withPath) row.append(mk('div', { className: 'share-path' + (share.exists ? '' : ' muted'), textContent: share.path + (share.exists ? '' : ' (file is gone)') }));
+    row.append(mk('div', { className: 'share-ctl' }, input, copy, stop));
+    return row;
+  }
+
+  async function renderShare() {
+    const cur = $('#share-cur'), all = $('#share-all');
+    let shares;
+    try { shares = (await shareApi('GET', 'api/shares')).shares; }
+    catch (e) { cur.replaceChildren(mk('p', { className: 'muted', textContent: 'Could not load: ' + errText(e) })); all.replaceChildren(); return; }
+    const mine = shares.find((s) => s.path === state.path);
+    if (state.path && SHAREABLE.test(state.path) && !EXCALI.test(state.path)) {
+      if (mine) cur.replaceChildren(mk('p', { textContent: 'Anyone with this link can read the saved version of "' + state.path.split('/').pop() + '" (not edit, not browse other files):' }), linkRow(mine, false));
+      else {
+        const make = mk('button', { type: 'button', className: 'primary', textContent: 'Create read-only link' });
+        make.addEventListener('click', async () => {
+          make.disabled = true;
+          try { await shareApi('POST', 'api/share', { path: state.path }); await renderShare(); }
+          catch (e) { make.disabled = false; alert('Could not create link: ' + errText(e)); }
+        });
+        cur.replaceChildren(mk('p', { textContent: '"' + state.path.split('/').pop() + '" is not shared yet.' }), make);
+      }
+    } else cur.replaceChildren();
+    all.className = shares.length ? '' : 'muted';
+    all.replaceChildren(...(shares.length ? shares.map((s) => linkRow(s, true)) : [document.createTextNode('Nothing is shared.')]));
+  }
+
+  async function openShare() {
+    if (!state.path || !SHAREABLE.test(state.path)) return;
+    $('#share-cur').replaceChildren(); $('#share-all').textContent = 'Loading…';
+    dlg.showModal();
+    await renderShare();
+  }
+  $('#share-close').addEventListener('click', () => dlg.close());
+  dlg.addEventListener('click', (e) => { if (e.target === dlg) dlg.close(); });     // click on the backdrop
+
   // ---------------------------------------------------------------- Bases (*.base) -> kanban / table
   const propsCache = new Map();            // path -> { m: mtime string, props }   (survives until Refresh)
 
@@ -603,6 +666,7 @@
   bar.edit.addEventListener('click', startEdit);
   bar.save.addEventListener('click', saveCurrent);
   bar.close.addEventListener('click', closeEditor);
+  bar.share.addEventListener('click', openShare);
   bar.rename.addEventListener('click', renameCurrent);
   bar.del.addEventListener('click', deleteCurrent);
   $('#new-note').addEventListener('click', () => createFile('note'));

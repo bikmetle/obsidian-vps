@@ -4,3 +4,4 @@ viewer/vendor/excalidraw/
 .api.env
 .api-secret
 __pycache__/
+shares/

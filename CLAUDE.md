@@ -67,3 +67,17 @@
   isEmpty/lower, now()/today()/date(), "7d" date maths, if()). Only front matter is read: inline `#tags`, links and backlinks are not available.
   A filter/formula that cannot be evaluated shows a warning banner and excludes the note.
 - Tests: `node --test tests/bases.test.mjs`.
+
+## Share links (public, read-only, one file per URL)
+
+- In the viewer, **Share** (bar above a note/.txt/image) creates `https://labhealth.pro/s/<43-char token>`; anyone with the link sees that one
+  file, rendered read-only (`viewer/share/share.js`, markdown via marked + DOMPurify; wiki links / non-data images are dropped). No login.
+  The dialog also lists all links with **Stop sharing** (revokes immediately). Drawings (`*.excalidraw*`), `.canvas` and `.base` can't be shared.
+- Backend: `notes-api` (`/notes/api/share` POST/DELETE, `/notes/api/shares` GET behind basic auth; public `GET /s/<token>` page and `/s/<token>/raw`).
+  Tokens live in `~/obsidian-sync/shares/shares.json` (mode 600, mounted at `/shares`, git-ignored, outside the vault). One link per file; it
+  serves the *current saved* version, follows renames done in the web UI, and is dropped when the file is deleted in the web UI.
+  A damaged `shares.json` fails closed (500). Public routes still require nginx's secret header + host.
+- nginx (`nginx/notes.conf`): `location ^~ /s/` (GET only, no basic auth) and `/s-assets/` (share.js/css + the two vendor libs only).
+  Deploy: scp `server.py`, `compose.yaml`, `nginx/notes.conf`, `viewer/{index.html,app.js,app.css}`, `viewer/share/*`; `mkdir -p ~/obsidian-sync/shares`;
+  `docker compose up -d notes-api`; `sudo bash ~/obsidian-sync/nginx/install.sh`.
+- No rate limit on `/s/` (would need an http-level `limit_req_zone`); the 256-bit token is the protection.
