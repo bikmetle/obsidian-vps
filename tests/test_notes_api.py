@@ -258,6 +258,67 @@ class T(unittest.TestCase):
             self.assertEqual(self.req("POST", "/notes/api/auth/login", b'{"user":"me","password":"correct horse"}', base=NO_SESSION)[0], 200)
             H["Cookie"] = "notes_session=" + server.session_make(server.auth_config())
 
+    def test_scoped_user(self):
+        server.FAIL_PER_IP, server.FAIL_TOTAL = 100, 1000
+        try:
+            os.environ.update(NOTES_SCOPED_USER="bot", NOTES_SCOPED_PASSWORD="bot password 123")
+            import subprocess
+            subprocess.run([sys.executable, os.path.join(os.path.dirname(server.__file__), "authtool.py"), server.AUTH_FILE, "--scoped", "Projects/courier"],
+                           check=True, capture_output=True)
+            login = lambda u, p: self.req("POST", "/notes/api/auth/login", json.dumps({"user": u, "password": p}).encode(), base=NO_SESSION)
+            s, js, _, r = login("bot", "bot password 123")
+            self.assertEqual(s, 200, js)
+            B = dict(NO_SESSION, Cookie=r.getheader("Set-Cookie").split(";")[0])
+            self.assertEqual(login("bot", "wrong")[0], 401)
+            self.assertEqual(login("me", "bot password 123")[0], 401)
+            self.assertEqual(login("me", "correct horse")[0], 200)            # main user still works
+            # the main user puts files in and outside the folder
+            for rel in ("Projects/courier/doing/a.md", "Projects/courier/todo/t.md", "Projects/other/x.md", "Projects/courier.md", "root.md"):
+                self.assertEqual(self.put(rel, b"x", **{"If-None-Match": "*"})[0], 200)
+            # reads / index only inside the folder
+            self.assertEqual(self.req("GET", "/notes/api/file?path=Projects/courier/doing/a.md", base=B)[0], 200)
+            for rel in ("Projects/other/x.md", "Projects/courier.md", "root.md", "Projects/courier", "Projects/courier/../other/x.md"):
+                self.assertIn(self.req("GET", "/notes/api/file?path=" + rel, base=B)[0], (400, 403), rel)
+            s, js, *_ = self.req("GET", "/notes/api/index", base=B)
+            self.assertEqual(sorted(f["p"] for f in js["files"]), ["Projects/courier/doing/a.md", "Projects/courier/todo/t.md"])
+            # writes: create + edit inside, nothing outside
+            self.assertEqual(self.req("PUT", "/notes/api/file?path=Projects/courier/todo/new.md", b"n", {"If-None-Match": "*"}, base=B)[0], 200)
+            self.assertEqual(self.req("PUT", "/notes/api/file?path=Projects/courier/todo/new.md", b"n2", {"If-Match": sha(b"n")}, base=B)[0], 200)
+            for rel in ("Projects/other/y.md", "root2.md", "Projects/other/x.md"):
+                self.assertEqual(self.req("PUT", "/notes/api/file?path=" + rel, b"n", {"If-None-Match": "*"}, base=B)[0], 403, rel)
+            self.assertEqual(self.req("PUT", "/notes/api/file?path=Projects/other/x.md", b"n", {"If-Match": sha(b"x")}, base=B)[0], 403)
+            # move: only inside
+            mv = lambda a, b: self.req("POST", "/notes/api/move", json.dumps({"from": a, "to": b}).encode(), base=B)[0]
+            self.assertEqual(mv("Projects/courier/doing/a.md", "Projects/courier/done/a.md"), 200)
+            self.assertEqual(mv("Projects/courier/done/a.md", "Projects/other/a.md"), 403)
+            self.assertEqual(mv("Projects/other/x.md", "Projects/courier/x.md"), 403)
+            self.assertEqual(mv(None, "Projects/courier/x.md"), 400)
+            # no delete, no shares, and not accepted by nginx's check (pages + /notes/files/)
+            self.assertEqual(self.req("DELETE", "/notes/api/file?path=Projects/courier/todo/new.md", headers={"If-Match": sha(b"n2")}, base=B)[0], 403)
+            self.assertTrue(os.path.exists(os.path.join(ROOT, "Projects/courier/todo/new.md")))
+            self.assertEqual(self.req("GET", "/notes/api/shares", base=B)[0], 403)
+            self.assertEqual(self.req("POST", "/notes/api/share", b'{"path":"Projects/courier/todo/t.md"}', base=B)[0], 403)
+            self.assertEqual(self.req("GET", "/notes/api/auth/check", base=B)[0], 401)
+            # a scoped cookie cannot be turned into a main-user cookie by dropping the id, or into another scope
+            c = B["Cookie"].split("=")[1]
+            nonce, exp, uid, mac = c.split(".")
+            self.assertEqual(self.req("GET", "/notes/api/index", base=dict(NO_SESSION, Cookie="notes_session=%s.%s.%s" % (nonce, exp, mac)))[0], 401)
+            self.assertEqual(self.req("GET", "/notes/api/index", base=dict(NO_SESSION, Cookie="notes_session=%s.%s.00000000.%s" % (nonce, exp, mac)))[0], 401)
+            # changing the scoped password logs only that user out; the main session survives
+            os.environ["NOTES_SCOPED_PASSWORD"] = "second password 456"
+            subprocess.run([sys.executable, os.path.join(os.path.dirname(server.__file__), "authtool.py"), server.AUTH_FILE, "--scoped", "Projects/courier"],
+                           check=True, capture_output=True)
+            t = time.time_ns() + 10 ** 10; os.utime(server.AUTH_FILE, ns=(t, t))
+            self.assertEqual(self.req("GET", "/notes/api/index", base=B)[0], 401)
+            self.assertEqual(self.req("GET", "/notes/api/index")[0], 200)
+            self.assertEqual(login("bot", "bot password 123")[0], 401)
+            self.assertEqual(login("bot", "second password 456")[0], 200)
+        finally:
+            for k in ("NOTES_SCOPED_USER", "NOTES_SCOPED_PASSWORD"): os.environ.pop(k, None)
+            server.FAIL_PER_IP, server.FAIL_TOTAL = 5, 40
+            write_auth()
+            H["Cookie"] = "notes_session=" + server.session_make(server.auth_config())
+
     def test_index(self):
         def w(rel, data):
             full = os.path.join(ROOT, rel); os.makedirs(os.path.dirname(full), exist_ok=True)

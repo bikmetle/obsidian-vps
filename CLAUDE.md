@@ -42,6 +42,12 @@
   Create / change it with `NOTES_WEB_USER=... NOTES_WEB_PASSWORD=... python3 notes-api/authtool.py <out>` (e.g. source `.env`, write locally,
   `scp` to `hostkey:obsidian-sync/auth/auth.json`; never print the password). Changing the password, or replacing `session_key`, logs every
   browser out (sessions are signed with both). Sessions are stateless: logout only drops the cookie of that browser.
+- Scoped users: `auth.json` may also hold `"scoped": [{id, user, salt, hash, scope}]`. Add / change one with
+  `NOTES_SCOPED_USER=... NOTES_SCOPED_PASSWORD=... python3 notes-api/authtool.py <auth.json copy> --scoped Projects/courier` (then scp it back, `mv` into place;
+  needs notes-api >= the scoped-user version, no restart needed for the file itself). A scoped user can read / create / edit / move files strictly inside its
+  folder and sees only those in `/notes/api/index`; it cannot delete, share, or pass nginx's `auth_request` (so no viewer pages and no `/notes/files/`).
+  Its cookie carries its id and is keyed with its own password hash: changing its password logs out only that user. Re-creating the main user keeps scoped users.
+  Current one: `courier-mcp` -> `Projects/courier` (credentials in `.env` as `COURIER_MCP_USER` / `COURIER_MCP_PASSWORD`).
 - Brute force: 5 failed logins / 15 min per client IP (`X-Real-IP` from nginx) and 40 / 15 min overall, then 429; a failed login also sleeps 0.5 s.
 - Deploy: `mkdir -p ~/obsidian-sync/auth`, scp `auth.json`, `server.py`, `compose.yaml`, `nginx/notes.conf`, `nginx/install.sh`,
   `viewer/.` (new `login/`, `index.html`, `app.js`, `app.css`); `docker compose up -d notes-api`; `sudo bash ~/obsidian-sync/nginx/install.sh`
@@ -113,5 +119,6 @@
   Nothing else is exposed (no read of todo/done, no delete, no edit of existing notes except the appended comment).
 - It logs in to the public notes-api with `NOTES_WEB_USER` / `NOTES_WEB_PASSWORD` (+ `NOTES_URL`, default `https://labhealth.pro`), so it gets the same
   guards as the web UI: trash copies, sync queue to the devices, 409 on collisions. It does NOT touch files on the host.
+- Use the scoped login (`COURIER_MCP_USER` / `COURIER_MCP_PASSWORD` from `.env`), not the main user: the server then refuses anything outside `Projects/courier`.
 - Register: `claude mcp add courier -s user -e NOTES_WEB_USER=... -e NOTES_WEB_PASSWORD=... -- node /home/bikmetle/projects/obsidian-vps/mcp/courier-mcp.mjs`
   (the password then lives in `~/.claude.json`, not in the repo). Tests: `node --test tests/courier-mcp.test.mjs` (spawns server.py on a temp vault).

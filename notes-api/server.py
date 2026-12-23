@@ -63,6 +63,17 @@ def auth_config():
                 if not isinstance(d.get(k), str) or not d[k]:
                     raise ValueError("auth file: missing " + k)
             bytes.fromhex(d["salt"]); bytes.fromhex(d["hash"]); bytes.fromhex(d["session_key"])
+            d["scoped"] = d.get("scoped") or []
+            if not isinstance(d["scoped"], list):
+                raise ValueError("auth file: scoped must be a list")
+            for u in d["scoped"]:      # extra users limited to one folder of the vault (see Handler.need_scope)
+                for k in ("id", "user", "salt", "hash", "scope"):
+                    if not isinstance(u.get(k), str) or not u[k]:
+                        raise ValueError("auth file: scoped user missing " + k)
+                bytes.fromhex(u["salt"]); bytes.fromhex(u["hash"])
+                if not re.fullmatch(r"[0-9a-f]{8}", u["id"]) or u["user"] == d["user"]:
+                    raise ValueError("auth file: bad scoped user")
+                split_rel(u["scope"])
             _auth_cache.update(mtime=mtime, data=d)
         return _auth_cache["data"]
     except (OSError, ValueError, json.JSONDecodeError) as e:
@@ -74,31 +85,44 @@ def password_hash(password, salt_hex):
     return hashlib.scrypt(password.encode("utf-8"), salt=bytes.fromhex(salt_hex), **SCRYPT).hex()
 
 
-def session_mac(cfg, payload):
+def session_mac(cfg, payload, user=None):
     # keyed with the random session key AND the password hash: changing the password logs every device out
-    key = bytes.fromhex(cfg["session_key"]) + bytes.fromhex(cfg["hash"])
+    key = bytes.fromhex(cfg["session_key"]) + bytes.fromhex((user or cfg)["hash"])
     return hmac.new(key, payload.encode(), hashlib.sha256).hexdigest()
 
 
-def session_make(cfg, now=None):
+def session_make(cfg, now=None, user=None):
+    """user: a scoped-user record from cfg["scoped"]; its id is part of the signed payload. None = the full-access user."""
     exp = int(now if now is not None else time.time()) + SESSION_DAYS * 86400
-    payload = "%s.%d" % (secrets.token_hex(8), exp)
-    return payload + "." + session_mac(cfg, payload)
+    payload = "%s.%d" % (secrets.token_hex(8), exp) + ("." + user["id"] if user else "")
+    return payload + "." + session_mac(cfg, payload, user)
 
 
-def session_valid(cookie_header, now=None):
+def session_principal(cookie_header, now=None):
+    """None (no valid session), "full" (the main user) or the scope folder (str) of a scoped user."""
     cfg = auth_config()
     if not cfg or not cookie_header:
-        return False
+        return None
     for part in cookie_header.split(";"):
         name, _, value = part.strip().partition("=")
         if name != COOKIE:
             continue
-        m = re.fullmatch(r"([0-9a-f]{16}\.(\d{1,12}))\.([0-9a-f]{64})", value)
-        if m and hmac.compare_digest(session_mac(cfg, m.group(1)), m.group(3)) \
-                and int(m.group(2)) > (now if now is not None else time.time()):
-            return True
-    return False
+        m = re.fullmatch(r"([0-9a-f]{16}\.(\d{1,12})(?:\.([0-9a-f]{8}))?)\.([0-9a-f]{64})", value)
+        if not m or int(m.group(2)) <= (now if now is not None else time.time()):
+            continue
+        user = None
+        if m.group(3):
+            user = next((u for u in cfg["scoped"] if u["id"] == m.group(3)), None)
+            if not user:
+                continue
+        if hmac.compare_digest(session_mac(cfg, m.group(1), user), m.group(4)):
+            return user["scope"] if user else "full"
+    return None
+
+
+def session_valid(cookie_header, now=None):
+    """Full-access session only. This is what nginx's auth_request asks (pages and /notes/files/), so scoped users never pass it."""
+    return session_principal(cookie_header, now) == "full"
 
 
 def login_throttled(ip, now):
@@ -119,8 +143,10 @@ def login_check(ip, user, password):
         if login_throttled(ip, now):
             raise ApiError(429, "Too many failed attempts. Try again in a few minutes.")
     # always do the (slow) hash and both comparisons, so timing says nothing about which part was wrong
-    ok_pw = hmac.compare_digest(password_hash(password, cfg["salt"]), cfg["hash"])
-    ok_user = hmac.compare_digest(user.encode("utf-8"), cfg["user"].encode("utf-8"))
+    who = next((u for u in cfg["scoped"] if hmac.compare_digest(user.encode("utf-8"), u["user"].encode("utf-8"))), None)
+    rec = who or cfg
+    ok_pw = hmac.compare_digest(password_hash(password, rec["salt"]), rec["hash"])
+    ok_user = who is not None or hmac.compare_digest(user.encode("utf-8"), cfg["user"].encode("utf-8"))
     if not (ok_pw and ok_user):
         with LOCK:
             _fails.setdefault(ip, []).append(now)
@@ -129,7 +155,7 @@ def login_check(ip, user, password):
         raise ApiError(401, "Wrong username or password")
     with LOCK:
         _fails.pop(ip, None)
-    return session_make(cfg, now)
+    return session_make(cfg, now, who)
 
 
 def cookie_header(value, max_age):
@@ -576,8 +602,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 raise ApiError(403, "bad origin")
             if self.headers.get("Sec-Fetch-Site", "same-origin") not in ("same-origin", "none"):
                 raise ApiError(403, "cross-site request")
-        if session and not session_valid(self.headers.get("Cookie", "")):
-            raise ApiError(401, "login required")
+        if session:
+            self.principal = session_principal(self.headers.get("Cookie", ""))
+            if not self.principal:
+                raise ApiError(401, "login required")
+
+    def need_scope(self, rel):
+        """A scoped user may only touch files strictly inside its folder; the full user may touch everything."""
+        if self.principal == "full":
+            return
+        parts = split_rel(rel)
+        scope = split_rel(self.principal)
+        if parts[:len(scope)] != scope or len(parts) <= len(scope):
+            raise ApiError(403, "outside your folder")
+
+    def need_full(self):
+        if self.principal != "full":
+            raise ApiError(403, "not allowed for this user")
 
     def client_ip(self):
         return (self.headers.get("X-Real-IP") or self.client_address[0])[:64]   # set by nginx; trusted after the secret check
@@ -676,6 +717,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
             self.check_gate(mutating=method != "GET")
             if route == "/notes/api/file" and method == "GET":
+                self.need_scope(self.query_path())
                 data, version = op_get(self.query_path())
                 self.send_response(200)
                 self.send_header("Content-Type", "application/octet-stream")
@@ -685,9 +727,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(data)
             elif route == "/notes/api/index" and method == "GET":
-                self.send_json(200, op_index())
+                idx = op_index()
+                if self.principal != "full":
+                    pre = self.principal + "/"
+                    idx["files"] = [f for f in idx["files"] if f["p"].startswith(pre)]
+                self.send_json(200, idx)
             elif route == "/notes/api/file" and method == "PUT":
                 rel = self.query_path()
+                self.need_scope(rel)
                 data = self.read_body(MAX_TEXT)
                 with LOCK:
                     res = op_put(rel, data, self.headers.get("If-Match", "").strip('"'),
@@ -695,23 +742,29 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.send_json(200, res)
             elif route == "/notes/api/file" and method == "DELETE":
                 rel = self.query_path()
+                self.need_full()          # scoped users can read, create, edit and move, but not delete
                 with LOCK:
                     res = op_delete(rel, self.headers.get("If-Match", "").strip('"'))
                 self.send_json(200, res)
             elif route == "/notes/api/shares" and method == "GET":
+                self.need_full()
                 self.send_json(200, op_share_list())
             elif route == "/notes/api/share" and method == "POST":
+                self.need_full()
                 body = json.loads(self.read_body(4096) or b"{}")
                 with LOCK:
                     res = op_share_create(body.get("path"))
                 self.send_json(200, res)
             elif route == "/notes/api/share" and method == "DELETE":
+                self.need_full()
                 q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
                 with LOCK:
                     res = op_share_revoke((q.get("token") or [""])[0])
                 self.send_json(200, res)
             elif route == "/notes/api/move" and method == "POST":
                 body = json.loads(self.read_body(4096) or b"{}")
+                self.need_scope(body.get("from"))
+                self.need_scope(body.get("to"))
                 with LOCK:
                     res = op_move(body.get("from"), body.get("to"))
                 self.send_json(200, res)
