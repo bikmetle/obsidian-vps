@@ -64,9 +64,9 @@ after(() => { mcp?.kill(); api?.kill(); proxy?.close(); fs.rmSync(tmp, { recursi
 
 const out = (r) => r.result.content[0].text;
 
-test("lists exactly the eight tools", async () => {
+test("lists exactly the nine tools", async () => {
   const r = await rpc("tools/list", {});
-  assert.deepEqual(r.result.tools.map((t) => t.name).sort(), ["add_todo", "list_docs", "list_doing", "list_todo", "move_doing", "read_doc", "read_doing", "start_todo"]);
+  assert.deepEqual(r.result.tools.map((t) => t.name).sort(), ["add_todo", "list_docs", "list_doing", "list_todo", "move_doing", "read_doc", "read_doing", "set_risk", "start_todo"]);
 });
 
 test("add_todo creates a note, sanitises the title, refuses duplicates", async () => {
@@ -129,6 +129,27 @@ test("list_todo / start_todo move a card from todo to doing only", async () => {
   assert.ok(fs.existsSync(note("Projects/courier/courier-notes.md")));
   fs.rmSync(note("Projects/courier/doing/Start me.md"));
   fs.rmSync(note("Projects/courier/todo/Start me.md"));
+});
+
+test("set_risk: changes only the risk property of a card in doing", async () => {
+  const card = note("Projects/courier/doing/Risky.md");
+  const read = () => fs.readFileSync(card, "utf8");
+  const body = "Text\nrisk: in the body\n\n---\nrule\n";
+  fs.writeFileSync(card, `---\ntype: fix\nrisk:\n---\n\n${body}`);
+  const r = await call("set_risk", { name: "Risky", risk: "low" });
+  assert.ok(!r.result.isError, out(r));
+  assert.equal(read(), `---\ntype: fix\nrisk: low\n---\n\n${body}`);
+  await call("set_risk", { name: "Risky", risk: "high" });
+  assert.equal(read(), `---\ntype: fix\nrisk: high\n---\n\n${body}`);
+  fs.writeFileSync(card, "---\ntype: fix\n---\nText");
+  await call("set_risk", { name: "Risky", risk: "medium" });
+  assert.equal(read(), "---\ntype: fix\nrisk: medium\n---\nText");
+  fs.writeFileSync(card, "Text");
+  await call("set_risk", { name: "Risky", risk: "low" });
+  assert.equal(read(), "---\nrisk: low\n---\n\nText");
+  assert.ok((await call("set_risk", { name: "Risky", risk: "none" })).result.isError);
+  assert.ok((await call("set_risk", { name: "nope", risk: "low" })).result.isError);
+  fs.rmSync(card);
 });
 
 test("move_doing: to done, to blocked with comment, bad target, collision, missing", async () => {

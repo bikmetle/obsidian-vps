@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // MCP server (stdio) that lets an agent work a kanban folder in the notes vault and read its docs:
 //   <DIR>/todo   - agent may ADD and LIST notes, and MOVE them to doing
-//   <DIR>/doing  - agent may LIST and READ notes, and MOVE them to done / blocked
+//   <DIR>/doing  - agent may LIST and READ notes, SET their risk property, and MOVE them to done / blocked
 //   <DIR>/done, <DIR>/blocked - move targets only
 //   <DIR>/docs   - agent may LIST and READ notes, subfolders included
 // It talks to the notes-api over HTTPS with the scoped courier login (the normal web login is read-only), so every guard (session, vault-confined paths,
@@ -18,6 +18,7 @@ const USER = process.env.NOTES_WEB_USER || "";
 const PASSWORD = process.env.NOTES_WEB_PASSWORD || "";
 const ORIGIN = new URL(BASE).origin;
 const TARGETS = ["done", "blocked"];
+const RISKS = ["low", "medium", "high"];
 
 // ---- notes-api client ------------------------------------------------------------------------------------------
 let cookie = "";
@@ -111,6 +112,18 @@ function docPath(name) {
   }
   if (!/\.md$/i.test(n)) n += ".md";
   return n;
+}
+
+// Set one front matter property, adding the front matter if the note has none. The rest of the note is kept as it is.
+function setProperty(note, key, value) {
+  const eol = note.includes("\r\n") ? "\r\n" : "\n";
+  const front = note.match(/^---\r?\n(?:(?!---\r?$).*\n)*?---(?=\r?\n|$)/m);
+  if (!front || front.index !== 0) return `---${eol}${key}: ${value}${eol}---${eol}${eol}${note}`;
+  const lines = front[0].split(eol);
+  const at = lines.findIndex((l) => l.startsWith(`${key}:`));
+  if (at < 0) lines.splice(-1, 0, `${key}: ${value}`);
+  else lines[at] = `${key}: ${value}`;
+  return lines.join(eol) + note.slice(front[0].length);
 }
 
 // Move a note between two board folders.
@@ -216,6 +229,31 @@ const tools = {
     async run({ name }) {
       const { text: t } = await getText(`${DIR}/docs/${docPath(name)}`);
       return text(t);
+    },
+  },
+
+  set_risk: {
+    description: `Set the "risk" property of a note in ${DIR}/doing. The rest of the note is not changed.`,
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "File name from list_doing." },
+        risk: { type: "string", enum: RISKS },
+      },
+      required: ["name", "risk"],
+      additionalProperties: false,
+    },
+    async run({ name, risk }) {
+      if (!RISKS.includes(risk)) throw new Error(`"risk" must be one of: ${RISKS.join(", ")}`);
+      const file = existingName(name);
+      const path = `${DIR}/doing/${file}`;
+      const { text: cur, version } = await getText(path);
+      const res = await api("PUT", "/notes/api/file?" + q(path), {
+        body: Buffer.from(setProperty(cur, "risk", risk), "utf8"),
+        headers: { "If-Match": version, "Content-Type": "text/markdown; charset=utf-8" },
+      });
+      if (!res.ok) await fail(res, "update failed");
+      return text(`Set risk of ${file} to ${risk}`);
     },
   },
 
