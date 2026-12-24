@@ -139,7 +139,7 @@
     }
   }
 
-  // ctx: { file: rec, formulas: {name: exprString}, now: Date, warn(msg) }
+  // ctx: { file: rec, self: rec of the .base file (`this`), formulas: {name: exprString}, now: Date, warn(msg) }
   function evaluate(node, ctx) {
     const ev = (n) => evaluate(n, ctx);
     switch (node.k) {
@@ -178,6 +178,15 @@
     return v === undefined ? null : v;
   }
   function member(o, name, ctx) {
+    if (o && o.__root === 'this') {                                        // only this.file (the .base file) is known here
+      if (name !== 'file' || !ctx.self) throw new Error('this.' + name + ' is not supported');
+      return { __root: 'thisfile' };
+    }
+    if (o && o.__root === 'thisfile') {
+      const v = fileProp(ctx.self, name, ctx);
+      if (v === undefined) throw new Error('this.file.' + name + ' is not supported');
+      return v;
+    }
     if (o && o.__root === 'file') { const v = fileProp(ctx.file, name, ctx); return v === undefined ? { __method: name, __self: o } : v; }
     if (o && o.__root === 'note') return noteProp(ctx.file, String(name));
     if (o && o.__root === 'formula') return formula(String(name), ctx);
@@ -304,7 +313,7 @@
     const now = opts.now || new Date();
     const rows = [];
     await pool(files, 12, async (rec) => {
-      const ctx = { file: rec, formulas: base.formulas, now, warn };
+      const ctx = { file: rec, self: base.self, formulas: base.formulas, now, warn };
       let ok = false;
       try {
         ok = await withProps(rec, opts.loadProps, () => evalFilter(base.filters, ctx) && evalFilter(view.filters, ctx));
@@ -320,7 +329,7 @@
   // Property ids: "file.folder", "note.status", "status", "formula.x"
   function getProp(base, rec, prop, now, warn) {
     const p = String(prop);
-    const ctx = { file: rec, formulas: base.formulas, now, warn };
+    const ctx = { file: rec, self: base.self, formulas: base.formulas, now, warn };
     try {
       if (p.startsWith('file.')) return fileProp(rec, p.slice(5), ctx) ?? null;
       if (p.startsWith('note.')) return noteProp(rec, p.slice(5));
@@ -487,6 +496,7 @@
     if (!base.views.length) { container.append(el('p', 'muted', 'This base has no views.')); return; }
     const head = el('div', 'bk-views'); const body = el('div', 'bk-body'); container.append(head, body);
     const files = await hooks.listFiles();
+    base.self = files.find((f) => f.path === hooks.path);
     let active = 0;
     const refresh = el('button', 'bk-refresh', '↻ Refresh'); refresh.type = 'button'; refresh.title = 'Re-read the notes'; refresh.addEventListener('click', () => hooks.refresh());
 

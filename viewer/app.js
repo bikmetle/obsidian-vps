@@ -376,6 +376,7 @@
     doc.replaceChildren(host);
     doc.classList.add('wide');
     await window.Bases.render(host, text, {
+      path,
       listFiles: listAllFiles,
       loadProps: loadFrontMatter,
       href: (p) => '#/' + enc(p),

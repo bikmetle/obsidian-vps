@@ -149,3 +149,19 @@ test("display values", () => {
   assert.equal(B.display(null), "");
   assert.equal(B.display(false), "false");
 });
+
+test("this.file is the .base file itself", async () => {
+  const text = `filters:\n  and:\n    - file.inFolder(this.file.folder)\n    - file.ext == "md"\nviews:\n  - type: kanban\n`;
+  const base = B.parseBase(text);
+  base.self = rec("DevMark/tasks.base", {});
+  const sel = await B.selectRows(base, base.views[0], vault(), { loadProps: loader([]) });
+  assert.equal(sel.rows.length, 6);
+  assert.ok(sel.rows.every((r) => r.path.startsWith("DevMark/")));
+  assert.deepEqual(sel.warnings, []);
+});
+
+test("an unsupported use of this is reported, not silently empty", async () => {
+  const { sel } = await run(`filters:\n  and:\n    - file.inFolder(this.file.folder)\nviews:\n  - type: table\n`);
+  assert.equal(sel.rows.length, 0);
+  assert.match(sel.warnings.join(), /this\.file is not supported/);
+});
