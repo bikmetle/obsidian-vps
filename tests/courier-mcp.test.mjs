@@ -64,9 +64,9 @@ after(() => { mcp?.kill(); api?.kill(); proxy?.close(); fs.rmSync(tmp, { recursi
 
 const out = (r) => r.result.content[0].text;
 
-test("lists exactly the six tools", async () => {
+test("lists exactly the eight tools", async () => {
   const r = await rpc("tools/list", {});
-  assert.deepEqual(r.result.tools.map((t) => t.name).sort(), ["add_todo", "list_docs", "list_doing", "move_doing", "read_doc", "read_doing"]);
+  assert.deepEqual(r.result.tools.map((t) => t.name).sort(), ["add_todo", "list_docs", "list_doing", "list_todo", "move_doing", "read_doc", "read_doing", "start_todo"]);
 });
 
 test("add_todo creates a note, sanitises the title, refuses duplicates", async () => {
@@ -105,6 +105,30 @@ test("list_docs / read_doc see only docs, subfolders included", async () => {
     assert.doesNotMatch(out(r), /keep out/);
   }
   assert.ok((await call("read_doc", { name: "nope.md" })).result.isError);
+});
+
+test("list_todo / start_todo move a card from todo to doing only", async () => {
+  fs.mkdirSync(note("Projects/courier/todo"), { recursive: true });
+  fs.writeFileSync(note("Projects/courier/todo/Start me.md"), "go");
+  const names = JSON.parse(out(await call("list_todo"))).map((x) => x.name);
+  assert.ok(names.includes("Start me.md"));
+
+  assert.match(out(await call("start_todo", { name: "Start me" })), /todo -> doing/);
+  assert.equal(fs.readFileSync(note("Projects/courier/doing/Start me.md"), "utf8"), "go");
+  assert.ok(!fs.existsSync(note("Projects/courier/todo/Start me.md")));
+
+  const gone = await call("start_todo", { name: "Start me" });
+  assert.ok(gone.result.isError); assert.match(out(gone), /no such note in todo/);
+  fs.writeFileSync(note("Projects/courier/todo/Start me.md"), "second");
+  const clash = await call("start_todo", { name: "Start me" });
+  assert.ok(clash.result.isError); assert.match(out(clash), /already exists in doing/);
+  assert.equal(fs.readFileSync(note("Projects/courier/doing/Start me.md"), "utf8"), "go");
+  for (const bad of ["../courier-notes.md", "../done/x", "/etc/passwd", ".hidden"]) {
+    assert.ok((await call("start_todo", { name: bad })).result.isError, bad);
+  }
+  assert.ok(fs.existsSync(note("Projects/courier/courier-notes.md")));
+  fs.rmSync(note("Projects/courier/doing/Start me.md"));
+  fs.rmSync(note("Projects/courier/todo/Start me.md"));
 });
 
 test("move_doing: to done, to blocked with comment, bad target, collision, missing", async () => {

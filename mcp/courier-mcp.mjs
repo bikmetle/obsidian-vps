@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // MCP server (stdio) that lets an agent work a kanban folder in the notes vault and read its docs:
-//   <DIR>/todo   - agent may ADD notes
+//   <DIR>/todo   - agent may ADD and LIST notes, and MOVE them to doing
 //   <DIR>/doing  - agent may LIST and READ notes, and MOVE them to done / blocked
 //   <DIR>/done, <DIR>/blocked - move targets only
 //   <DIR>/docs   - agent may LIST and READ notes, subfolders included
@@ -97,7 +97,7 @@ function fileNameFromTitle(title) {
 function existingName(name) {
   let n = String(name || "").trim();
   if (!n) throw new Error("name is required");
-  if (/[\\/\x00]/.test(n) || n.startsWith(".") || n.includes("..")) throw new Error("name must be a plain file name from list_doing");
+  if (/[\\/\x00]/.test(n) || n.startsWith(".") || n.includes("..")) throw new Error("name must be a plain file name from list_todo or list_doing");
   if (!/\.md$/i.test(n)) n += ".md";
   return n;
 }
@@ -111,6 +111,17 @@ function docPath(name) {
   }
   if (!/\.md$/i.test(n)) n += ".md";
   return n;
+}
+
+// Move a note between two board folders.
+async function moveNote(file, from, to) {
+  const res = await api("POST", "/notes/api/move", {
+    body: JSON.stringify({ from: `${DIR}/${from}/${file}`, to: `${DIR}/${to}/${file}` }),
+    headers: { "Content-Type": "application/json" },
+  });
+  if (res.status === 404) throw new Error(`no such note in ${from}: ${file}`);
+  if (res.status === 409) throw new Error(`"${file}" already exists in ${to}; nothing moved`);
+  if (!res.ok) await fail(res, "move failed");
 }
 
 // ---- tools -----------------------------------------------------------------------------------------------------
@@ -138,6 +149,29 @@ const tools = {
       if (res.status === 409) throw new Error(`a todo note named "${name}" already exists`);
       if (!res.ok) await fail(res, "create failed");
       return text(`Created todo/${name}`);
+    },
+  },
+
+  list_todo: {
+    description: `List the notes waiting in ${DIR}/todo (file name, size, last modified).`,
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    async run() {
+      return listing(await listNotes(`${DIR}/todo`), "No notes in todo.");
+    },
+  },
+
+  start_todo: {
+    description: `Move a note from ${DIR}/todo to ${DIR}/doing, i.e. start work on it. Use only when the user asks for that task. Fails if a note with that name is already in doing.`,
+    inputSchema: {
+      type: "object",
+      properties: { name: { type: "string", description: "File name from list_todo." } },
+      required: ["name"],
+      additionalProperties: false,
+    },
+    async run({ name }) {
+      const file = existingName(name);
+      await moveNote(file, "todo", "doing");
+      return text(`Moved ${file}: todo -> doing`);
     },
   },
 
@@ -200,15 +234,8 @@ const tools = {
     async run({ name, to, comment }) {
       if (!TARGETS.includes(to)) throw new Error(`"to" must be one of: ${TARGETS.join(", ")}`);
       const file = existingName(name);
-      const from = `${DIR}/doing/${file}`;
       const dest = `${DIR}/${to}/${file}`;
-      const res = await api("POST", "/notes/api/move", {
-        body: JSON.stringify({ from, to: dest }),
-        headers: { "Content-Type": "application/json" },
-      });
-      if (res.status === 404) throw new Error(`no such note in doing: ${file}`);
-      if (res.status === 409) throw new Error(`"${file}" already exists in ${to}; nothing moved`);
-      if (!res.ok) await fail(res, "move failed");
+      await moveNote(file, "doing", to);
       let msg = `Moved ${file}: doing -> ${to}`;
       if (typeof comment === "string" && comment.trim()) {
         try {
