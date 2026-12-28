@@ -2,7 +2,7 @@
 // MCP server (stdio) that lets an agent work a kanban folder in the notes vault and read its docs:
 //   <DIR>/todo   - agent may ADD and LIST notes, and MOVE them to doing
 //   <DIR>/doing  - agent may LIST and READ notes, SET their risk property, and MOVE them to done / blocked
-//   <DIR>/done, <DIR>/blocked - move targets only
+//   <DIR>/done, <DIR>/blocked - move targets; agent may LIST notes, not read them
 //   <DIR>/docs   - agent may LIST and READ notes, subfolders included
 // It talks to the notes-api over HTTPS with the scoped courier login (the normal web login is read-only), so every guard (session, vault-confined paths,
 // trash copies of old versions, sync queue to the Obsidian devices) applies. The server only lets this login change notes in Projects/courier.
@@ -18,6 +18,7 @@ const USER = process.env.NOTES_WEB_USER || "";
 const PASSWORD = process.env.NOTES_WEB_PASSWORD || "";
 const ORIGIN = new URL(BASE).origin;
 const TARGETS = ["done", "blocked"];
+const BOARD = ["todo", "doing", ...TARGETS];
 const RISKS = ["low", "medium", "high"];
 
 // ---- notes-api client ------------------------------------------------------------------------------------------
@@ -94,6 +95,17 @@ function fileNameFromTitle(title) {
   return n + ".md";
 }
 
+// Titles that differ only in case and punctuation count as the same: agents name git branches after them.
+const titleKey = (name) => name.replace(/\.md$/i, "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-|-$/g, "") || name;
+
+// Fails if one of the board folders already has a note with this title.
+async function refuseSameTitle(file, columns, outcome) {
+  for (const column of columns) {
+    const same = (await listNotes(`${DIR}/${column}`)).find((n) => titleKey(n.name) === titleKey(file));
+    if (same) throw new Error(`a note with this title already exists in ${column}: "${same.name}"; ${outcome}`);
+  }
+}
+
 // A name given by the agent for an EXISTING note: must be a bare file name, no path tricks.
 function existingName(name) {
   let n = String(name || "").trim();
@@ -142,7 +154,7 @@ const text = (s) => ({ content: [{ type: "text", text: s }] });
 
 const tools = {
   add_todo: {
-    description: `Create a new note in ${DIR}/todo. Fails if a note with the same title already exists there.`,
+    description: `Create a new note in ${DIR}/todo. Fails if todo, doing, blocked or done already has a note with the same title, ignoring case and punctuation.`,
     inputSchema: {
       type: "object",
       properties: {
@@ -155,6 +167,7 @@ const tools = {
     async run({ title, body }) {
       const name = fileNameFromTitle(title);
       const path = `${DIR}/todo/${name}`;
+      await refuseSameTitle(name, BOARD, "nothing created");
       const res = await api("PUT", "/notes/api/file?" + q(path), {
         body: Buffer.from(typeof body === "string" ? body : "", "utf8"),
         headers: { "If-None-Match": "*", "Content-Type": "text/markdown; charset=utf-8" },
@@ -173,8 +186,24 @@ const tools = {
     },
   },
 
+  list_blocked: {
+    description: `List the notes in ${DIR}/blocked, work that cannot continue (file name, size, last modified).`,
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    async run() {
+      return listing(await listNotes(`${DIR}/blocked`), "No notes in blocked.");
+    },
+  },
+
+  list_done: {
+    description: `List the notes in ${DIR}/done, finished work (file name, size, last modified).`,
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    async run() {
+      return listing(await listNotes(`${DIR}/done`), "No notes in done.");
+    },
+  },
+
   start_todo: {
-    description: `Move a note from ${DIR}/todo to ${DIR}/doing, i.e. start work on it. Use only when the user asks for that task. Fails if a note with that name is already in doing.`,
+    description: `Move a note from ${DIR}/todo to ${DIR}/doing, i.e. start work on it. Use only when the user asks for that task. Fails if a note with that name is already in doing, or blocked or done has one with the same title.`,
     inputSchema: {
       type: "object",
       properties: { name: { type: "string", description: "File name from list_todo." } },
@@ -183,6 +212,7 @@ const tools = {
     },
     async run({ name }) {
       const file = existingName(name);
+      await refuseSameTitle(file, TARGETS, "nothing moved");
       await moveNote(file, "todo", "doing");
       return text(`Moved ${file}: todo -> doing`);
     },
