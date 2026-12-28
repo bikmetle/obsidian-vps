@@ -64,9 +64,9 @@ after(() => { mcp?.kill(); api?.kill(); proxy?.close(); fs.rmSync(tmp, { recursi
 
 const out = (r) => r.result.content[0].text;
 
-test("lists exactly the nine tools", async () => {
+test("lists exactly the eleven tools", async () => {
   const r = await rpc("tools/list", {});
-  assert.deepEqual(r.result.tools.map((t) => t.name).sort(), ["add_todo", "list_docs", "list_doing", "list_todo", "move_doing", "read_doc", "read_doing", "set_risk", "start_todo"]);
+  assert.deepEqual(r.result.tools.map((t) => t.name).sort(), ["add_todo", "list_blocked", "list_docs", "list_doing", "list_done", "list_todo", "move_doing", "read_doc", "read_doing", "set_risk", "start_todo"]);
 });
 
 test("add_todo creates a note, sanitises the title, refuses duplicates", async () => {
@@ -76,6 +76,41 @@ test("add_todo creates a note, sanitises the title, refuses duplicates", async (
   const dup = await call("add_todo", { title: 'Add: "retry" / backoff?' });
   assert.ok(dup.result.isError); assert.match(out(dup), /already exists/);
   assert.ok((await call("add_todo", { title: "///" })).result.content[0].text.length > 0);
+});
+
+test("list_blocked / list_done name the cards, without their text", async () => {
+  assert.equal(out(await call("list_blocked")), "No notes in blocked.");
+  assert.equal(out(await call("list_done")), "No notes in done.");
+  for (const column of ["blocked", "done"]) {
+    fs.mkdirSync(note(`Projects/courier/${column}`), { recursive: true });
+    fs.writeFileSync(note(`Projects/courier/${column}/In ${column}.md`), "secret text");
+    const r = await call(`list_${column}`);
+    assert.deepEqual(JSON.parse(out(r)).map((x) => x.name), [`In ${column}.md`]);
+    assert.doesNotMatch(out(r), /secret text/);
+    fs.rmSync(note(`Projects/courier/${column}/In ${column}.md`));
+  }
+});
+
+test("add_todo refuses a title that another column has", async () => {
+  for (const column of ["todo", "doing", "blocked", "done"]) {
+    fs.mkdirSync(note(`Projects/courier/${column}`), { recursive: true });
+    const file = note(`Projects/courier/${column}/Fix - Login in ${column}.md`);
+    fs.writeFileSync(file, "old");
+    // The same title, and one that differs only in case and punctuation: both give one branch name.
+    for (const title of [`Fix - Login in ${column}`, `fix: login, in ${column}!`]) {
+      const r = await call("add_todo", { title, body: "new" });
+      assert.ok(r.result.isError, `${column}: ${title}`);
+      assert.match(out(r), new RegExp(`already exists in ${column}: "Fix - Login in ${column}.md"`));
+    }
+    assert.equal(fs.readFileSync(file, "utf8"), "old");
+    fs.rmSync(file);
+  }
+  fs.writeFileSync(note("Projects/courier/done/Ошибка входа.md"), "old");
+  assert.ok((await call("add_todo", { title: "ошибка  входа" })).result.isError);
+  const other = await call("add_todo", { title: "Вход" });
+  assert.ok(!other.result.isError, out(other));
+  fs.rmSync(note("Projects/courier/done/Ошибка входа.md"));
+  fs.rmSync(note("Projects/courier/todo/Вход.md"));
 });
 
 test("list_doing / read_doing see only doing", async () => {
@@ -129,6 +164,22 @@ test("list_todo / start_todo move a card from todo to doing only", async () => {
   assert.ok(fs.existsSync(note("Projects/courier/courier-notes.md")));
   fs.rmSync(note("Projects/courier/doing/Start me.md"));
   fs.rmSync(note("Projects/courier/todo/Start me.md"));
+});
+
+test("start_todo refuses a card whose title blocked or done has", async () => {
+  for (const column of ["blocked", "done"]) {
+    fs.mkdirSync(note(`Projects/courier/${column}`), { recursive: true });
+    fs.writeFileSync(note(`Projects/courier/${column}/Old work in ${column}.md`), "old");
+    // An empty copy of a card can be left in todo after the card moved on.
+    const copy = note(`Projects/courier/todo/Old Work in ${column}.md`);
+    fs.writeFileSync(copy, "");
+    const r = await call("start_todo", { name: `Old Work in ${column}` });
+    assert.ok(r.result.isError, column);
+    assert.match(out(r), new RegExp(`already exists in ${column}: "Old work in ${column}.md"`));
+    assert.ok(fs.existsSync(copy) && !fs.existsSync(note(`Projects/courier/doing/Old Work in ${column}.md`)));
+    fs.rmSync(copy);
+    fs.rmSync(note(`Projects/courier/${column}/Old work in ${column}.md`));
+  }
 });
 
 test("set_risk: changes only the risk property of a card in doing", async () => {

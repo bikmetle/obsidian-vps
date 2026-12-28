@@ -118,7 +118,7 @@ The web UI is **read-only**. The only thing that may change notes is the courier
 ## MCP for a kanban folder (`mcp/courier-mcp.mjs`)
 
 - Local stdio MCP server (Node, no dependencies) for an agent working `Projects/courier` (`COURIER_DIR`; board = subfolders `todo/ doing/ blocked/ done/`, documentation in `docs/`,
-  see `courier_tasks.base`). Tools: `add_todo(title, body)` -> `todo/`; `list_todo`, `start_todo(name)` -> `doing/`; `list_doing`, `read_doing(name)`, `set_risk(name, risk: low|medium|high)` (the `risk` property only); `move_doing(name, to: done|blocked, comment?)`; `list_docs`, `read_doc(name)` (subfolders of `docs/` included).
+  see `courier_tasks.base`). Tools: `add_todo(title, body)` -> `todo/`, refused when any of the four folders has that title (case and punctuation aside); `list_blocked`, `list_done` (names only); `list_todo`, `start_todo(name)` -> `doing/` (refused when `blocked/` or `done/` has that title); `list_doing`, `read_doing(name)`, `set_risk(name, risk: low|medium|high)` (the `risk` property only); `move_doing(name, to: done|blocked, comment?)`; `list_docs`, `read_doc(name)` (subfolders of `docs/` included).
   Nothing else is exposed (no reading of note text in todo/done, no delete, no edit of existing notes except the appended comment and `risk`).
 - It logs in to the public notes-api with `NOTES_WEB_USER` / `NOTES_WEB_PASSWORD` (+ `NOTES_URL`, default `https://labhealth.pro`), so it gets the server's guards:
   trash copies, sync queue to the devices, 409 on collisions. It does NOT touch files on the host.
